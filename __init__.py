@@ -1,5 +1,7 @@
-import mathutils
+import os
+import re
 import bpy
+import bmesh
 import hashlib
 import numpy as np
 
@@ -7,13 +9,11 @@ bl_info = {
     "name": "Material Batch Tools",
     "description": "Batch tools for quickly modifying, copying, and pasting nodes on all materials in selected objects",
     "author": "Theanine3D",
-    "version": (2, 5, 0),
-    "blender": (3, 0, 0),
+    "blender": (4, 2, 0),
     "category": "Material",
     "location": "Properties -> Material Properties",
     "support": "COMMUNITY"
 }
-
 
 # PROPERTY DEFINITIONS
 bake_node_preset = {
@@ -21,14 +21,7 @@ bake_node_preset = {
     "interpolation": "Linear",
     "projection": "FLAT",
     "projection_blend": 0.0,
-    "extension": "REPEAT",
-    "name": "Bake Target Node"
-}
-
-node_unify_settings = {
-    "name": "",
-    "type": "",
-    "material": ""
+    "extension": "REPEAT"
 }
 
 
@@ -52,7 +45,7 @@ class MatBatchProperties(bpy.types.PropertyGroup):
     VCConvertDataType: bpy.props.EnumProperty(
         name="Data Type", description="The data type that the 'Convert Vertex Color Slot' button will convert the selected slot to", items=[("FLOAT_COLOR", 'Color', '32-bit floating point color per channel - recommended for baked HDR light', 0), ("BYTE_COLOR", 'Byte Color', '8-bit integer color per channel - the most common format for game engines', 1)], default="BYTE_COLOR")
     AlphaBlendMode: bpy.props.EnumProperty(
-        name="Blend Mode", description="The Blend Mode and Shadow Mode to set in the material(s). If set to Alpha Blend, Shadow Mode will be set to Alpha Clip", items=[("OPAQUE", 'Opaque', "No transparency. Any Principled BSDF 'Alpha' input connection will be removed (value reset to 1.0), and any Mix Shader + Transparent BSDF setup will be collapsed into a direct shader connection", 0), ("CLIP", 'Alpha Clip', 'Pixels will be either 100 percent transparent or 100 percent opaque', 1), ("BLEND", 'Alpha Blend', 'Pixels will be anywhere between 0 to 100 percent transparent', 2)], default=0)
+        name="Blend Mode", description="The blend mode to set in the material(s). Alpha Blend uses the 'Blended' Render Method. Opaque and Alpha Clip use 'Dithered'", items=[("OPAQUE", 'Opaque', "No transparency. Any Principled BSDF 'Alpha' input connection will be removed (value reset to 1.0), and any Mix Shader + Transparent BSDF setup will be collapsed into a direct shader connection", 0), ("CLIP", 'Alpha Clip', 'Pixels will be either 100 percent transparent or 100 percent opaque', 1), ("BLEND", 'Alpha Blend', 'Pixels will be anywhere between 0 to 100 percent transparent', 2)], default=0)
     AlphaBlendFilter: bpy.props.EnumProperty(
         name="Filter", description="Only materials that satisfy this filter will be modified", items=[("NOFILTER", 'None', 'No filter. All materials will be modified', 0), ("PRINCIPLEDNODE", 'Principled BSDF Alpha', 'There must be a Principled node in the material, and its "Alpha" input is either connected to another node or is less than 1.000', 1), ("TRANSPARENTNODE", 'Transparent BSDF', 'There must be at least one Transparent BSDF in the material', 2)], default=0)
     AlphaThreshold: bpy.props.FloatProperty(
@@ -61,6 +54,8 @@ class MatBatchProperties(bpy.types.PropertyGroup):
         name="Copied Node", description="The name of the node from which settings were copied", default="", maxlen=200)
     SavedNodeType: bpy.props.StringProperty(
         name="Copied Node Type", description="The type of the node from which settings were copied", default="", maxlen=200)
+    SavedNodeMaterial: bpy.props.StringProperty(
+        name="Copied Node Material", description="The name of the material containing the node from which settings were copied", default="", maxlen=200)
     UnifyFilterLabel: bpy.props.StringProperty(
         name="Label Filter", description="If specified, the Unify button will only affect any nodes that have this custom label. Case sensitive! Leave blank if you want to alter ALL nodes of the same type as the template node", default="", maxlen=100)
     SwitchShaderTarget: bpy.props.EnumProperty(
@@ -79,15 +74,18 @@ class MatBatchProperties(bpy.types.PropertyGroup):
                                                                                                                          ("HDRTA", "HDR Lightmap with Alpha", "Same as the HDR Lightmap template, but with transparency, using the diffuse/albedo texture's alpha channel", 8),
                                                                                                                          ("PP", 'Mirror UV', "Mirroring / ping pong effect applied to any UV Maps, on both X and Y axis", 9),
                                                                                                                          ("NO_PP", 'Unmirror UV', "Removes the mirror / ping pong effect from any UV Maps, on both X and Y axis", 10),
+                                                                                                                         ("CUSTOM", 'Custom Template', "Copies the node graph of the material chosen below onto the other materials, while keeping each material's own diffuse/albedo texture", 11),
                                                                                                                          ], default=0)
+    CustomTemplateMaterial: bpy.props.PointerProperty(
+        type=bpy.types.Material, name="Custom Template", description="The material whose node graph is used by the 'Custom Template' option. The diffuse/albedo texture slot is detected automatically, or you can mark it yourself by giving an Image Texture node the label 'Albedo'. Later changes to this material are picked up the next time the template is applied")
     SkipTexture: bpy.props.StringProperty(
         name="Skip Texture", description="Any texture containing this string in its filename will NOT be assigned in any image texture when applying a material template (optional - leave blank if unneeded)", default="", maxlen=200)
     BackfaceCamera: bpy.props.BoolProperty(
-        name="Camera", description="Affects whether backface culling is enabled for the active camera. In Blender 4.1 or lower, this setting controls the legacy 'Backface Culling' setting", default=True)
+        name="Camera", description="Affects whether backface culling is enabled for the active camera", default=True)
     BackfaceShadow: bpy.props.BoolProperty(
-        name="Shadow", description="Affects whether backface culling is enabled for shadows. Only supported in Blender 4.2 or higher", default=True)
+        name="Shadow", description="Affects whether backface culling is enabled for shadows", default=True)
     BackfaceLightProbe: bpy.props.BoolProperty(
-        name="Light Probe Volume", description="Affects whether backface culling is enabled for light probe volume capture. Only supported in Blender 4.2 or higher", default=True)
+        name="Light Probe Volume", description="Affects whether backface culling is enabled for light probe volume capture", default=True)
     IsolateCollection: bpy.props.BoolProperty(
         name="Isolate to Collection", description="If enabled, any isolated meshes are moved to a separate collection for easier finding", default=True)
     IsolateTrait: bpy.props.EnumProperty(
@@ -98,6 +96,9 @@ class MatBatchProperties(bpy.types.PropertyGroup):
 
 
 # FUNCTION DEFINITIONS
+
+NO_MATERIALS_MSG = "There are no valid materials in the selected objects"
+
 
 def display_msg_box(message="", title="Info", icon='INFO'):
     ''' Open a pop-up message box to notify the user of something               '''
@@ -112,73 +113,86 @@ def display_msg_box(message="", title="Info", icon='INFO'):
 
     bpy.context.window_manager.popup_menu(draw, title=title, icon=icon)
 
-def update_alpha_settings(mat, alpha_mode, shadow_mode, alpha_threshold):
-    if bpy.app.version >= (4, 2, 0):
 
-        if alpha_mode != "CLIP":
-            # Remove the Math "Greater Than" node if one exists, bridging its
-            # source (e.g. an Image Texture's Alpha output) directly to its
-            # destination(s) (e.g. a Mix Shader's Factor) so the alpha
-            # connection is preserved
-            node_tree = bpy.data.materials[mat].node_tree
-            for node in node_tree.nodes:
-                if node.type == 'MATH' and node.operation == "GREATER_THAN":
-                    from_socket = None
-                    if node.inputs[0].links:
-                        from_socket = node.inputs[0].links[0].from_socket
-                    if from_socket is not None:
-                        for link in list(node.outputs[0].links):
-                            node_tree.links.new(from_socket, link.to_socket)
-                    node_tree.nodes.remove(node)
-                    break
+def get_props(context):
+    return context.scene.MatBatchProperties
 
-        if alpha_mode == "BLEND":
-            alpha_mode = "BLENDED"
-                
-        elif alpha_mode == "CLIP":
-            greaterthan_node = None
-            img_tex_node = None
-            principled_node = None
-            mix_shader_node = None
 
-            # Search for existing nodes first
-            for node in bpy.data.materials[mat].node_tree.nodes:
-                if node.type == 'MATH' and node.operation == "GREATER_THAN":
-                    greaterthan_node = node
-                    continue
-                elif node.type == 'TEX_IMAGE' and node.image:
-                    img_tex_node = node
-                    continue
-                elif node.type == 'MIX_SHADER':
-                    mix_shader_node = node
-                    continue
-                elif node.type == "BSDF_PRINCIPLED":
-                    principled_node = node
-                    continue
-            if img_tex_node is not None and (principled_node is not None or mix_shader_node is not None):
-                if greaterthan_node is None:
-                    greaterthan_node = bpy.data.materials[mat].node_tree.nodes.new(type='ShaderNodeMath')
-                    greaterthan_node.operation = "GREATER_THAN"
-                greaterthan_node.location = (img_tex_node.location.x + 100, img_tex_node.location.y - 286)
-                bpy.data.materials[mat].node_tree.links.new(img_tex_node.outputs[1], greaterthan_node.inputs[0])
-                if principled_node is not None:
-                    bpy.data.materials[mat].node_tree.links.new(greaterthan_node.outputs[0], principled_node.inputs[4])
-                elif mix_shader_node is not None:
-                    bpy.data.materials[mat].node_tree.links.new(greaterthan_node.outputs[0], mix_shader_node.inputs[0])
-            alpha_mode = "DITHERED"
-        else:
-            alpha_mode = "DITHERED"
+def get_selected_meshes(context):
+    return [obj for obj in context.selected_objects if obj.type == "MESH"]
 
-        bpy.data.materials[mat].surface_render_method = alpha_mode
-    else:
-        bpy.data.materials[mat].blend_method = alpha_mode
-        bpy.data.materials[mat].shadow_method = shadow_mode
-        bpy.data.materials[mat].alpha_threshold = alpha_threshold
 
-def recursive_node_search(startnode, end_node_type):
-    '''Searches upstream through a node's input links, breadth-first, for the closest node of the specified type. Returns None if no such node is found.'''
+def ensure_node_tree(material):
+    '''Makes sure the material has a node tree. Blender 5.0+ materials always use nodes, so this only matters in older versions'''
+    if bpy.app.version < (5, 0, 0) and not material.use_nodes:
+        material.use_nodes = True
+    return material.node_tree is not None
+
+
+def get_selected_materials(context, require_nodes=True, create_node_trees=False):
+    '''Returns every unique, editable material assigned to the selected mesh objects, as a list of material datablocks.
+    Materials linked from another .blend file are skipped, because changes to them can't be saved'''
+    materials = []
+    seen = set()
+
+    for obj in get_selected_meshes(context):
+        for slot in obj.material_slots:
+            material = slot.material
+            # slot.material can be None if the slot is empty
+            if material is None or material in seen:
+                continue
+            seen.add(material)
+            if material.library is not None:
+                continue
+            if create_node_trees:
+                ensure_node_tree(material)
+            if require_nodes and material.node_tree is None:
+                continue
+            materials.append(material)
+
+    return materials
+
+
+def get_output_node(material):
+    '''Returns the active Material Output node. Falls back to the first Material Output node found, or None'''
+    first_output = None
+    for node in material.node_tree.nodes:
+        if node.type == 'OUTPUT_MATERIAL':
+            if node.is_active_output:
+                return node
+            if first_output is None:
+                first_output = node
+    return first_output
+
+
+def get_connected_nodes(material):
+    '''Returns the names of all nodes that are connected (directly or indirectly) to the final Material Output.
+    Each node is visited only once, so this stays fast on large or heavily branching graphs. Call it once per
+    material and reuse the result, rather than checking nodes one at a time'''
+    connected = set()
+    output_node = get_output_node(material)
+    if output_node is None:
+        return connected
+
+    connected.add(output_node.name)
+    stack = [output_node]
+    while stack:
+        current_node = stack.pop()
+        for input_socket in current_node.inputs:
+            for link in input_socket.links:
+                source_node = link.from_node
+                if source_node.name not in connected:
+                    connected.add(source_node.name)
+                    stack.append(source_node)
+
+    return connected
+
+
+def find_upstream_link(start_node, end_node_type):
+    '''Searches upstream through a node's input links, breadth-first, for the closest node of the specified type.
+    Returns the link that leads out of that node, or None if no such node is found.'''
     visited = set()
-    queue = [startnode]
+    queue = [start_node]
 
     while queue:
         current_node = queue.pop(0)
@@ -186,79 +200,194 @@ def recursive_node_search(startnode, end_node_type):
             for link in node_input.links:
                 upstream_node = link.from_node
                 if upstream_node.type == end_node_type:
-                    return upstream_node
+                    return link
                 if upstream_node.name not in visited:
                     visited.add(upstream_node.name)
                     queue.append(upstream_node)
 
     return None
 
-def check_for_selected(objectOnly=False):
-    list_of_mats = set()
 
-    # Check if any objects are selected.
-    if len(bpy.context.selected_objects) > 0:
+def find_upstream_image_node(start_socket, require_image=True):
+    '''Searches upstream from a single input socket, breadth-first, for the closest Image Texture node that has an image loaded
+    (or any Image Texture node, if require_image is False). Returns None if no such node is found.'''
+    visited = set()
+    queue = [start_socket]
 
-        # Check if we're only checking for selected objects, regardless if the objects have any materials
-        if objectOnly == False:
+    while queue:
+        socket = queue.pop(0)
+        for link in socket.links:
+            upstream_node = link.from_node
+            if upstream_node.type == 'TEX_IMAGE' and (upstream_node.image or not require_image):
+                return upstream_node
+            if upstream_node.name not in visited:
+                visited.add(upstream_node.name)
+                queue.extend(upstream_node.inputs)
 
-            # For each selected object
-            for obj in bpy.context.selected_objects:
-                if obj.type == "MESH":
-
-                    for slot in obj.material_slots:
-                        # slot.material can be None if the slot is empty
-                        if slot.material is None:
-                            continue
-                        list_of_mats.add(slot.material.name)
+    return None
 
 
-            if len(list_of_mats) > 0:
-                return list_of_mats
-            else:
-                display_msg_box(
-                    "There are no valid materials in the selected objects", "Error", "ERROR")
-                return False
-    else:
-        return False
+def find_albedo_image_node(material, require_image=True):
+    '''Finds the Image Texture node most likely to hold the diffuse/albedo texture. Nodes without an image
+    loaded are ignored, unless require_image is False. Search order:
+    1. A texture connected (directly or indirectly) to a shader's Base Color input
+    2. A texture connected to an Emission shader's Color input, or a Principled BSDF's Emission Color input
+    3. A texture connected to any other shader's Color input
+    4. The first Image Texture node in the material that has an image loaded'''
+    if material.node_tree is None:
+        return None
 
-def is_node_connected(material, node_to_check):
-    ''' Checks if a specified node is actually connected (indirectly or directly) to the final Material Output'''
-    
-    output_node = None
-    # Find the Material Output node
+    # Collect every shader node connected to the Material Output, closest first
+    shader_nodes = []
+    output_node = get_output_node(material)
+    if output_node is not None:
+        visited = set()
+        queue = [output_node]
+        while queue:
+            current_node = queue.pop(0)
+            for input_socket in current_node.inputs:
+                for link in input_socket.links:
+                    upstream_node = link.from_node
+                    if upstream_node.name in visited:
+                        continue
+                    visited.add(upstream_node.name)
+                    queue.append(upstream_node)
+                    if len(upstream_node.outputs) > 0 and upstream_node.outputs[0].type == 'SHADER':
+                        shader_nodes.append(upstream_node)
+
+    def search(get_input_name):
+        for shader_node in shader_nodes:
+            input_name = get_input_name(shader_node)
+            if input_name is not None and input_name in shader_node.inputs:
+                found_node = find_upstream_image_node(shader_node.inputs[input_name], require_image)
+                if found_node is not None:
+                    return found_node
+        return None
+
+    found_node = search(lambda node: "Base Color")
+    if found_node is None:
+        found_node = search(lambda node: "Color" if node.type == 'EMISSION' else "Emission Color")
+    if found_node is None:
+        found_node = search(lambda node: None if node.type in {'EMISSION', 'BSDF_TRANSPARENT'} else "Color")
+    if found_node is not None:
+        return found_node
+
     for node in material.node_tree.nodes:
-        if node.type == 'OUTPUT_MATERIAL':
-            output_node = node
-            break
-    
-    if not output_node:
-        return False
-    
-    # Function to recursively check connections
-    def check_connections(current_node):
-        if current_node == node_to_check:
-            return True
-        for input_socket in current_node.inputs:
-            for link in input_socket.links:
-                source_node = link.from_node
-                if check_connections(source_node):
-                    return True
-        return False
-    
-    # Start from the output node and check connections
-    return check_connections(output_node)
+        if node.type == 'TEX_IMAGE' and (node.image or not require_image):
+            return node
+    return None
 
-def find_faces_with_material(mesh_obj, material_name):
-    if material_name not in mesh_obj.data.materials:
+
+def find_diffuse_node(material, require_image=True):
+    '''Finds the diffuse Image Texture node of a material. If require_image is False, an Image Texture node
+    that feeds a color input but has no image loaded yet is also accepted'''
+    albedo_node = find_albedo_image_node(material)
+    if albedo_node is not None:
+        return albedo_node
+    if require_image:
+        return None
+
+    for node in material.node_tree.nodes:
+        if node.type == "TEX_IMAGE":
+            for link in node.outputs[0].links:
+                # Check if Image Texture is connected to a "color" socket, or a Mix node's A and B sockets
+                if "Color" in link.to_socket.name or link.to_socket.name in {"A", "B"}:
+                    return node
+    return None
+
+
+def get_active_face_material(obj):
+    '''Returns the material assigned to the active face if the object is in Edit mode. Otherwise returns the active material'''
+    if obj.type == "MESH" and obj.mode == 'EDIT':
+        bm = bmesh.from_edit_mesh(obj.data)
+        face = bm.faces.active
+        if face is not None and face.material_index < len(obj.material_slots):
+            face_material = obj.material_slots[face.material_index].material
+            if face_material is not None:
+                return face_material
+    return obj.active_material
+
+
+def is_lightmap_image(image):
+    '''Checks if an image looks like an HDR lightmap, judging by its name or file format'''
+    return ('light_' in image.name_full or '_light' in image.name_full or 'lightmap' in image.name_full
+            or 'OPEN_EXR' in image.file_format or 'HDR' in image.file_format)
+
+
+def update_alpha_settings(material, alpha_mode, alpha_threshold):
+    '''Applies a blend mode (OPAQUE, CLIP or BLEND) to a material. Since Blender 4.2 there is no material-level
+    alpha clip setting, so Alpha Clip is done with a Math "Greater Than" node instead'''
+    node_tree = material.node_tree
+    nodes = node_tree.nodes
+    links = node_tree.links
+
+    if alpha_mode != "CLIP":
+        # Remove the Math "Greater Than" node if one exists, bridging its
+        # source (e.g. an Image Texture's Alpha output) directly to its
+        # destination(s) (e.g. a Mix Shader's Factor) so the alpha
+        # connection is preserved
+        for node in nodes:
+            if node.type == 'MATH' and node.operation == "GREATER_THAN":
+                from_socket = None
+                if node.inputs[0].links:
+                    from_socket = node.inputs[0].links[0].from_socket
+                if from_socket is not None:
+                    for link in list(node.outputs[0].links):
+                        links.new(from_socket, link.to_socket)
+                nodes.remove(node)
+                break
+
+        material.surface_render_method = 'BLENDED' if alpha_mode == "BLEND" else 'DITHERED'
+        return
+
+    # Alpha Clip - search for existing nodes first
+    greaterthan_node = None
+    principled_node = None
+    mix_shader_node = None
+    for node in nodes:
+        if node.type == 'MATH' and node.operation == "GREATER_THAN":
+            greaterthan_node = node
+        elif node.type == 'MIX_SHADER':
+            mix_shader_node = node
+        elif node.type == "BSDF_PRINCIPLED":
+            principled_node = node
+    img_tex_node = find_albedo_image_node(material)
+
+    if img_tex_node is not None and (principled_node is not None or mix_shader_node is not None):
+        if greaterthan_node is None:
+            greaterthan_node = nodes.new(type='ShaderNodeMath')
+            greaterthan_node.operation = "GREATER_THAN"
+        greaterthan_node.location = (img_tex_node.location.x + 100, img_tex_node.location.y - 286)
+        links.new(img_tex_node.outputs[1], greaterthan_node.inputs[0])
+        if principled_node is not None:
+            links.new(greaterthan_node.outputs[0], principled_node.inputs["Alpha"])
+        elif mix_shader_node is not None:
+            links.new(greaterthan_node.outputs[0], mix_shader_node.inputs[0])
+
+    if greaterthan_node is not None:
+        greaterthan_node.inputs[1].default_value = alpha_threshold
+
+    material.surface_render_method = 'DITHERED'
+
+
+def find_faces_with_material(mesh_obj, material):
+    '''Returns the indices of all faces in the mesh that have the given material assigned'''
+    slot_indices = [index for index, slot in enumerate(mesh_obj.material_slots) if slot.material == material]
+    if len(slot_indices) == 0:
         return []
 
-    mat_index = mesh_obj.data.materials.find(material_name)
     material_indices = np.empty(len(mesh_obj.data.polygons), dtype=np.int32)
     mesh_obj.data.polygons.foreach_get("material_index", material_indices)
-    return np.flatnonzero(material_indices == mat_index).tolist()
+    return np.flatnonzero(np.isin(material_indices, slot_indices)).tolist()
 
-def separate_faces(mesh_obj, face_indices):
+
+def separate_faces(context, mesh_obj, face_indices):
+    '''Separates the given faces of a mesh object into a new object, and returns the new object'''
+    # Only this object may be selected, otherwise other objects would be pulled into Edit mode too
+    bpy.ops.object.select_all(action='DESELECT')
+    mesh_obj.select_set(True)
+    context.view_layer.objects.active = mesh_obj
+
     bpy.ops.object.mode_set(mode='EDIT')
     bpy.ops.mesh.reveal()
     bpy.ops.mesh.select_all(action='DESELECT')
@@ -273,2375 +402,2211 @@ def separate_faces(mesh_obj, face_indices):
     bpy.ops.mesh.separate(type='SELECTED')
     bpy.ops.object.mode_set(mode='OBJECT')
 
-    for obj in bpy.context.selected_objects:
-        bpy.context.view_layer.objects.active = obj
-        bpy.ops.object.material_slot_remove_unused()
+    new_objs = [obj for obj in context.selected_objects if obj != mesh_obj]
+
+    # Remove the material slots that each half no longer uses
+    for obj in [mesh_obj] + new_objs:
+        if len(obj.material_slots) == 0:
+            continue
+        try:
+            with context.temp_override(object=obj, active_object=obj, selected_objects=[obj]):
+                bpy.ops.object.material_slot_remove_unused()
+        except RuntimeError:
+            # Unused slots are harmless, so a failed cleanup shouldn't stop the separation
+            pass
 
     mesh_obj.select_set(False)
-    bpy.context.view_layer.objects.active = bpy.context.selected_objects[0]
-    new_obj = bpy.context.active_object
+    if len(new_objs) == 0:
+        return None
+    context.view_layer.objects.active = new_objs[0]
+    return new_objs[0]
 
-    return new_obj
+
+# Properties that are never copied from one node to another by copy_node_settings()
+NODE_PROPS_DO_NOT_COPY = {'rna_type', 'type', 'location', 'location_absolute', 'width', 'height', 'dimensions', 'name', 'label', 'inputs', 'outputs', 'internal_links', 'parent', 'use_custom_color', 'color', 'select', 'show_options',
+                          'show_preview', 'hide', 'mute', 'show_texture', 'bl_idname', 'bl_label', 'bl_description', 'bl_icon', 'bl_static_type', 'bl_width_default', 'bl_width_min', 'bl_width_max', 'bl_height_default', 'bl_height_min', 'bl_height_max', 'image'}
+
+
+def copy_node_settings(template_node, node):
+    '''Copies the input values and settings of the template node into another node of the same type'''
+
+    # Copy and paste inputs from template node. Sockets are matched by position, whether or not they hold a value
+    for template_input, node_input in zip(template_node.inputs, node.inputs):
+        if hasattr(node_input, "default_value") and hasattr(template_input, "default_value"):
+            try:
+                node_input.default_value = template_input.default_value
+            except (TypeError, ValueError, AttributeError):
+                pass
+
+    # Copy and paste properties from template node, but exclude the properties contained in the "do not copy" list
+    for prop in template_node.bl_rna.properties.keys():
+        if prop in NODE_PROPS_DO_NOT_COPY or node.is_property_readonly(prop):
+            continue
+        try:
+            setattr(node, prop, getattr(template_node, prop))
+        except (TypeError, ValueError, AttributeError):
+            pass
+
+    copy_node_special_data(template_node, node)
+
+
+def copy_node_special_data(template_node, node):
+    '''Copies the node data that plain property copying can't reach: curve points and color ramp stops'''
+
+    # Special operations for curve nodes - copying template curve data over
+    if 'CURVE' in template_node.type and 'CURVE' in node.type:
+        for template_curve, curve in zip(template_node.mapping.curves, node.mapping.curves):
+            # Match the point count first. A curve always keeps at least 2 points
+            while len(curve.points) > max(2, len(template_curve.points)):
+                curve.points.remove(curve.points[len(curve.points) - 1])
+            while len(curve.points) < len(template_curve.points):
+                curve.points.new(1, 1)
+
+            for template_point, point in zip(template_curve.points, curve.points):
+                point.location = template_point.location
+                point.handle_type = template_point.handle_type
+
+        node.mapping.use_clip = template_node.mapping.use_clip
+        node.mapping.clip_min_x = template_node.mapping.clip_min_x
+        node.mapping.clip_min_y = template_node.mapping.clip_min_y
+        node.mapping.clip_max_x = template_node.mapping.clip_max_x
+        node.mapping.clip_max_y = template_node.mapping.clip_max_y
+        node.mapping.update()
+
+    # Special operations for color ramp nodes - copying template gradient data over
+    if 'VALTORGB' in template_node.type and 'VALTORGB' in node.type:
+        template_stops = template_node.color_ramp.elements
+        stops = node.color_ramp.elements
+
+        # Match the stop count first. A color ramp always keeps at least 1 stop
+        while len(stops) > max(1, len(template_stops)):
+            stops.remove(stops[len(stops) - 1])
+        while len(stops) < len(template_stops):
+            stops.new(1.0)
+
+        for template_stop, stop in zip(template_stops, stops):
+            stop.position = template_stop.position
+            stop.color = template_stop.color
+
+        node.color_ramp.color_mode = template_node.color_ramp.color_mode
+        node.color_ramp.hue_interpolation = template_node.color_ramp.hue_interpolation
+        node.color_ramp.interpolation = template_node.color_ramp.interpolation
+        stops.update()
+
+
+# MATERIAL TEMPLATES
+
+# Each shading template is described by a handful of options, and built by apply_shading_template()
+#   shader          - 'EMISSION' or 'PRINCIPLED'
+#   texture         - keep the material's albedo texture, if one exists
+#   vertex_color    - add a Color Attribute node (multiplied onto the texture, if there is one)
+#   lightmap        - add an HDR lightmap texture (multiplied onto the texture, if there is one)
+#   additive        - add a Transparent BSDF to the shader, for an additive effect
+#   alpha           - 'CLIP' or 'BLEND': mix with a Transparent BSDF, using the albedo texture's alpha channel
+#   keep_alpha      - if the albedo texture was used for transparency before, connect it to the shader's Alpha again
+#   skip_texture    - whether the user's "Skip Texture" setting applies to this template
+#   render_method   - the material's Render Method
+_TEMPLATE_DEFAULTS = {"shader": 'EMISSION', "texture": False, "vertex_color": False, "lightmap": False, "additive": False,
+                      "alpha": None, "keep_alpha": False, "skip_texture": True, "render_method": 'DITHERED'}
+
+SHADING_TEMPLATES = {
+    "ECT": dict(_TEMPLATE_DEFAULTS, texture=True, vertex_color=True),
+    "EC": dict(_TEMPLATE_DEFAULTS, vertex_color=True),
+    "ACCT": dict(_TEMPLATE_DEFAULTS, texture=True, vertex_color=True, alpha='CLIP'),
+    "ACT": dict(_TEMPLATE_DEFAULTS, texture=True, vertex_color=True, additive=True, render_method='BLENDED'),
+    "AC": dict(_TEMPLATE_DEFAULTS, vertex_color=True, additive=True, render_method='BLENDED'),
+    "PT": dict(_TEMPLATE_DEFAULTS, shader='PRINCIPLED', texture=True, keep_alpha=True, skip_texture=False),
+    "PC": dict(_TEMPLATE_DEFAULTS, shader='PRINCIPLED', vertex_color=True),
+    "HDRT": dict(_TEMPLATE_DEFAULTS, texture=True, lightmap=True, render_method='BLENDED'),
+    "HDRTA": dict(_TEMPLATE_DEFAULTS, texture=True, lightmap=True, alpha='BLEND', render_method='BLENDED'),
+}
+
+
+def find_alpha_output_index(image_node):
+    '''Checks if an Image Texture node was being used for transparency. Returns the index of the output socket
+    used for it (0 = Color, 1 = Alpha), or None if the texture wasn't used for transparency'''
+    for output_index in (1, 0):
+        for link in image_node.outputs[output_index].links:
+            to_node = link.to_node
+            if (to_node.type == "BSDF_PRINCIPLED" and link.to_socket.identifier == "Alpha") or (to_node.type == "MIX_SHADER" and link.to_socket.identifier == "Fac") or (to_node.type == "MATH" and to_node.operation == "GREATER_THAN"):
+                return output_index
+    return None
+
+
+def apply_shading_template(material, obj, template, skip_texture):
+    '''Replaces the material's node graph with one of the built-in shading templates, while attempting to retain
+    the original base color and albedo texture. UV map and vertex color names are read from the given object'''
+    spec = SHADING_TEMPLATES[template]
+    nodes = material.node_tree.nodes
+    links = material.node_tree.links
+    connected = get_connected_nodes(material)
+
+    # Store the color of the existing Principled BSDF or Emission node (if any)
+    stored_color = None
+    for node in nodes:
+        if node.type in {'BSDF_PRINCIPLED', 'EMISSION'} and node.name in connected:
+            stored_color = tuple(node.inputs[0].default_value)
+            break
+
+    # Store the image of the existing albedo and HDR lightmap texture nodes (if any)
+    albedo_image = None
+    lightmap_image = None
+    alpha_output_index = None
+
+    if spec["texture"]:
+        if spec["lightmap"]:
+            # The detected albedo texture node is tried first, then every other node, with an
+            # extra check to make sure we're not using the HDR texture as the albedo
+            for node in [find_albedo_image_node(material)] + list(nodes):
+                if node is not None and node.type == 'TEX_IMAGE' and node.image and node.name in connected and not is_lightmap_image(node.image):
+                    albedo_image = node.image
+                    break
+
+            # Find the HDR texture in the material, if one was already present
+            for node in nodes:
+                if node.type == 'TEX_IMAGE' and node.image and is_lightmap_image(node.image):
+                    lightmap_image = node.image
+                    break
+        else:
+            albedo_node = find_albedo_image_node(material)
+            if albedo_node is not None:
+                albedo_image = albedo_node.image
+                # Check if the found texture was being used for transparency previously
+                if spec["keep_alpha"]:
+                    alpha_output_index = find_alpha_output_index(albedo_node)
+
+    # Clear existing nodes, and check if the designated "skipped texture" was stored
+    nodes.clear()
+    if albedo_image is not None and spec["skip_texture"] and skip_texture != "" and skip_texture in albedo_image.filepath:
+        albedo_image = None
+
+    material.surface_render_method = spec["render_method"]
+
+    # Shader
+    is_principled = spec["shader"] == 'PRINCIPLED'
+    shader_node = nodes.new(type='ShaderNodeBsdfPrincipled' if is_principled else 'ShaderNodeEmission')
+    shader_node.location = (0, 100)
+    if stored_color is not None:
+        # Copy the original base color over
+        shader_node.inputs[0].default_value = stored_color
+
+    # Albedo texture, with the object's first UV map
+    image_node = None
+    uv_map_node = None
+    texture_socket = None
+    if albedo_image is not None:
+        uv_map_node = nodes.new(type='ShaderNodeUVMap')
+        uv_map_node.location = (-700, 0)
+        if len(obj.data.uv_layers) > 0:
+            uv_map_node.uv_map = obj.data.uv_layers[0].name
+        image_node = nodes.new(type='ShaderNodeTexImage')
+        image_node.location = (-500, 0)
+        image_node.image = albedo_image
+        links.new(uv_map_node.outputs[0], image_node.inputs[0])
+        texture_socket = image_node.outputs[0]
+
+    # Second color source: vertex color or HDR lightmap
+    second_socket = None
+    if spec["vertex_color"]:
+        color_attr_node = nodes.new(type='ShaderNodeVertexColor')
+        color_attr_node.location = (-400, 150) if image_node is not None else (-200, 100)
+        if len(obj.data.color_attributes) > 0:
+            color_attr_node.layer_name = obj.data.color_attributes[0].name
+        second_socket = color_attr_node.outputs[0]
+
+    elif spec["lightmap"]:
+        hdr_tex_node = nodes.new(type='ShaderNodeTexImage')
+        hdr_tex_node.location = (-500, 350)
+        hdr_tex_node.label = "HDR Lightmap"
+        uv_hdr_map_node = nodes.new(type='ShaderNodeUVMap')
+        uv_hdr_map_node.location = (-700, 350)
+        uv_hdr_map_node.label = "HDR UV"
+        uv_hdr_map_node.uv_map = "lightmap"
+        links.new(uv_hdr_map_node.outputs[0], hdr_tex_node.inputs[0])
+
+        # Look for an HDR texture already stored in this Blender file, if one wasn't found earlier
+        if lightmap_image is not None:
+            hdr_tex_node.image = lightmap_image
+        else:
+            for searched_img in bpy.data.images:
+                if 'OPEN_EXR' in searched_img.file_format or 'HDR' in searched_img.file_format or 'lightmap' in searched_img.name_full:
+                    hdr_tex_node.image = searched_img
+
+        if image_node is not None:
+            image_node.label = "Albedo"
+            uv_map_node.label = "Albedo UV"
+        second_socket = hdr_tex_node.outputs[0]
+
+    # Multiply the two color sources together if both exist, then connect the result to the shader
+    color_socket = texture_socket if texture_socket is not None else second_socket
+    if texture_socket is not None and second_socket is not None:
+        mix_color_node = nodes.new(type='ShaderNodeMix')
+        mix_color_node.location = (-200, 100)
+        mix_color_node.data_type = 'RGBA'
+        mix_color_node.blend_type = 'MULTIPLY'
+        mix_color_node.inputs[0].default_value = 1.0  # Set the factor to 1.0
+        if spec["lightmap"]:
+            # HDR values go above 1.0, so they must not be clamped
+            mix_color_node.clamp_factor = False
+            mix_color_node.clamp_result = False
+            links.new(texture_socket, mix_color_node.inputs[6])
+            links.new(second_socket, mix_color_node.inputs[7])
+        else:
+            links.new(second_socket, mix_color_node.inputs[6])
+            links.new(texture_socket, mix_color_node.inputs[7])
+        color_socket = mix_color_node.outputs[2]
+
+    if color_socket is not None:
+        links.new(color_socket, shader_node.inputs[0])
+
+    # Reconnect the albedo texture to the Principled BSDF's alpha, with a Math node for alpha clipping
+    if alpha_output_index is not None and image_node is not None and is_principled:
+        greaterthan_node = nodes.new(type='ShaderNodeMath')
+        greaterthan_node.operation = 'GREATER_THAN'
+        greaterthan_node.location = (-200, -150)
+        links.new(image_node.outputs[alpha_output_index], greaterthan_node.inputs[0])
+        links.new(greaterthan_node.outputs[0], shader_node.inputs["Alpha"])
+
+    # Surface: the shader on its own, or combined with a Transparent BSDF
+    surface_socket = shader_node.outputs[0]
+    next_x = 300 if is_principled else 200
+
+    if spec["additive"] or spec["alpha"] is not None:
+        transparent_node = nodes.new(type='ShaderNodeBsdfTransparent')
+        transparent_node.location = (0, -100)
+
+        if spec["additive"]:
+            combine_node = nodes.new(type='ShaderNodeAddShader')
+            links.new(shader_node.outputs[0], combine_node.inputs[0])
+            links.new(transparent_node.outputs[0], combine_node.inputs[1])
+        else:
+            combine_node = nodes.new(type='ShaderNodeMixShader')
+            links.new(transparent_node.outputs[0], combine_node.inputs[1])
+            links.new(shader_node.outputs[0], combine_node.inputs[2])
+
+            if image_node is None:
+                # No texture to read alpha from, so the material stays fully visible
+                combine_node.inputs[0].default_value = 1.0
+            elif spec["alpha"] == 'CLIP':
+                # Blender 4.2 got rid of the alpha clip setting, so we use the Math node instead
+                greaterthan_node = nodes.new(type='ShaderNodeMath')
+                greaterthan_node.operation = 'GREATER_THAN'
+                greaterthan_node.location = (-200, -140)
+                links.new(image_node.outputs[1], greaterthan_node.inputs[0])
+                links.new(greaterthan_node.outputs[0], combine_node.inputs[0])
+            else:
+                links.new(image_node.outputs[1], combine_node.inputs[0])
+
+        combine_node.location = (next_x, 100)
+        surface_socket = combine_node.outputs[0]
+        next_x += 200
+
+    material_output_node = nodes.new(type='ShaderNodeOutputMaterial')
+    material_output_node.location = (next_x, 100)
+    links.new(surface_socket, material_output_node.inputs[0])
+
+
+def apply_mirror_uv(material):
+    '''Adds a mirroring / ping pong effect after every UV Map node in the material, on both X and Y axis'''
+    node_tree = material.node_tree
+
+    uv_map_nodes = [node for node in node_tree.nodes if node.type == 'UVMAP']
+
+    for uv_map_node in uv_map_nodes:
+        connections = [link.to_socket for link in uv_map_node.outputs[0].links]
+
+        # Skip UV Map nodes that are already mirrored, so the effect doesn't stack
+        if any(socket.node.label == "Ping Pong Separate" for socket in connections):
+            continue
+
+        # Create a Separate XYZ node
+        separate_xyz_node = node_tree.nodes.new(type='ShaderNodeSeparateXYZ')
+        separate_xyz_node.label = "Ping Pong Separate"
+        separate_xyz_node.location = uv_map_node.location.x, uv_map_node.location.y + 200
+        node_tree.links.new(uv_map_node.outputs[0], separate_xyz_node.inputs[0])
+
+        # Create the first Math node
+        math_node_1 = node_tree.nodes.new(type='ShaderNodeMath')
+        math_node_1.operation = 'PINGPONG'
+        math_node_1.label = "Ping Pong X"
+        math_node_1.inputs[1].default_value = 1.0
+        math_node_1.location = separate_xyz_node.location.x + 200, separate_xyz_node.location.y
+        node_tree.links.new(separate_xyz_node.outputs[0], math_node_1.inputs[0])
+
+        # Create the second Math node
+        math_node_2 = node_tree.nodes.new(type='ShaderNodeMath')
+        math_node_2.operation = 'PINGPONG'
+        math_node_2.label = "Ping Pong Y"
+        math_node_2.inputs[1].default_value = 1.0
+        math_node_2.location = separate_xyz_node.location.x + 200, separate_xyz_node.location.y - 100
+        node_tree.links.new(separate_xyz_node.outputs[1], math_node_2.inputs[0])
+
+        # Create the Combine XYZ node
+        combine_xyz_node = node_tree.nodes.new(type='ShaderNodeCombineXYZ')
+        combine_xyz_node.location = math_node_1.location.x + 200, (math_node_1.location.y + math_node_2.location.y) / 2
+        combine_xyz_node.label = "Ping Pong Combine"
+        combine_xyz_node.inputs[2].default_value = 0.0
+        node_tree.links.new(math_node_1.outputs['Value'], combine_xyz_node.inputs[0])
+        node_tree.links.new(math_node_2.outputs['Value'], combine_xyz_node.inputs[1])
+
+        # Reconnect the original connections to the Combine XYZ node
+        for socket in connections:
+            node_tree.links.new(combine_xyz_node.outputs['Vector'], socket)
+
+
+def remove_mirror_uv(material):
+    '''Removes the mirror / ping pong effect created by apply_mirror_uv()'''
+    node_tree = material.node_tree
+
+    pp_separate_nodes = [node for node in node_tree.nodes if node.label == 'Ping Pong Separate']
+
+    for pp_separate_node in pp_separate_nodes:
+        # Gather the ping pong chain defensively - parts of it may have been deleted or rewired by the user
+        in_socket = pp_separate_node.inputs[0].links[0].from_socket if pp_separate_node.inputs[0].links else None
+        pp_math_nodes = {link.to_node.name: link.to_node for output in list(pp_separate_node.outputs)[:2] for link in output.links if link.to_node.label in {"Ping Pong X", "Ping Pong Y"}}
+        pp_combine_nodes = {link.to_node.name: link.to_node for math_node in pp_math_nodes.values() for link in math_node.outputs[0].links if link.to_node.label == "Ping Pong Combine"}
+        out_sockets = [link.to_socket for combine_node in pp_combine_nodes.values() for link in combine_node.outputs[0].links]
+
+        # Reconnect the original connections
+        if in_socket is not None:
+            for out_socket in out_sockets:
+                node_tree.links.new(in_socket, out_socket)
+
+        # Remove Ping Pong nodes
+        for pp_node in list(pp_math_nodes.values()) + list(pp_combine_nodes.values()):
+            node_tree.nodes.remove(pp_node)
+        node_tree.nodes.remove(pp_separate_node)
+
+
+def material_has_trait(material, trait):
+    '''Checks if a material is transparent, emissive or animated. Only nodes that are actually connected to the Material Output are considered'''
+    connected = get_connected_nodes(material)
+    connected_nodes = [node for node in material.node_tree.nodes if node.name in connected]
+
+    if trait == "transparent":
+        for node in connected_nodes:
+            # Transparency scenario 1 - Principled BSDF with alpha input
+            if node.type == "BSDF_PRINCIPLED":
+                if len(node.inputs["Alpha"].links) > 0 or node.inputs["Alpha"].default_value != 1:
+                    return True
+            # Transparency scenario 2 - Transparent BSDF
+            elif node.type == "BSDF_TRANSPARENT":
+                return True
+
+    elif trait == "emissive":
+        for node in connected_nodes:
+            # Emissive scenario 1 - Principled BSDF with emissive input.
+            # Looked up by name - the socket indices have shifted between Blender versions
+            if node.type == "BSDF_PRINCIPLED":
+                em_color_slot = node.inputs["Emission Color"]
+                em_strength_slot = node.inputs["Emission Strength"]
+                if em_strength_slot.default_value != 0.0 or len(em_strength_slot.links) > 0:
+                    if len(em_color_slot.links) > 0:
+                        return True
+                    if list(em_color_slot.default_value)[:3] != [0.0, 0.0, 0.0]:
+                        return True
+            # Emissive scenario 2 - Emission shader
+            elif node.type == "EMISSION":
+                return True
+
+    elif trait == "animated":
+        # Animated scenario 1 - Animation data exists
+        if len(connected_nodes) > 0 and material.node_tree.animation_data is not None:
+            return True
+        # Animated scenario 2 - Image Sequence node
+        for node in connected_nodes:
+            if node.type == "TEX_IMAGE" and node.image and node.image.source == 'SEQUENCE':
+                return True
+
+    return False
+
+
+# CUSTOM TEMPLATE
+
+# Node properties that can't or shouldn't be copied when cloning a whole node graph
+NODE_PROPS_DO_NOT_CLONE = {'rna_type', 'type', 'inputs', 'outputs', 'internal_links', 'dimensions', 'parent', 'select', 'location', 'location_absolute',
+                           'bl_idname', 'bl_label', 'bl_description', 'bl_icon', 'bl_static_type', 'bl_width_default', 'bl_width_min', 'bl_width_max',
+                           'bl_height_default', 'bl_height_min', 'bl_height_max'}
+
+# Material settings that are copied from the custom template material along with its node graph
+CUSTOM_TEMPLATE_MATERIAL_SETTINGS = ('surface_render_method', 'use_backface_culling', 'use_backface_culling_shadow', 'use_backface_culling_lightprobe_volume',
+                                     'use_transparency_overlap', 'use_raytrace_refraction', 'thickness_mode', 'use_thickness_from_shadow',
+                                     'displacement_method', 'max_vertex_displacement', 'volume_intersection_method', 'use_transparent_shadow')
+
+
+def clone_node_tree(source_tree, target_tree):
+    '''Replaces the contents of the target node tree with a copy of the source node tree: all nodes, their settings,
+    their socket values and the links between them. Node groups are shared, not duplicated.
+    Returns a dictionary that maps each source node's name to its new copy'''
+    target_tree.nodes.clear()
+    new_nodes = {}
+
+    for source_node in source_tree.nodes:
+        try:
+            node = target_tree.nodes.new(source_node.bl_idname)
+        except RuntimeError:
+            # Undefined node type, e.g. from an add-on that isn't installed
+            continue
+
+        for prop in source_node.bl_rna.properties:
+            if prop.identifier in NODE_PROPS_DO_NOT_CLONE or prop.is_readonly:
+                continue
+            try:
+                setattr(node, prop.identifier, getattr(source_node, prop.identifier))
+            except (TypeError, ValueError, AttributeError):
+                pass
+
+        copy_node_special_data(source_node, node)
+
+        # Image sequence / movie settings
+        if source_node.type == 'TEX_IMAGE':
+            for setting in ('frame_duration', 'frame_start', 'frame_offset', 'use_cyclic', 'use_auto_refresh'):
+                setattr(node.image_user, setting, getattr(source_node.image_user, setting))
+
+        # Socket values. Sockets are matched by position
+        for source_sockets, sockets in ((source_node.inputs, node.inputs), (source_node.outputs, node.outputs)):
+            for source_socket, socket in zip(source_sockets, sockets):
+                socket.hide = source_socket.hide
+                if hasattr(source_socket, "default_value") and hasattr(socket, "default_value"):
+                    try:
+                        socket.default_value = source_socket.default_value
+                    except (TypeError, ValueError, AttributeError):
+                        pass
+
+        new_nodes[source_node.name] = node
+
+    # Frames are assigned once every node exists. A node's location is relative to its frame,
+    # so locations are set afterwards
+    for source_node in source_tree.nodes:
+        node = new_nodes.get(source_node.name)
+        if node is not None and source_node.parent is not None and source_node.parent.name in new_nodes:
+            node.parent = new_nodes[source_node.parent.name]
+    for source_node in source_tree.nodes:
+        node = new_nodes.get(source_node.name)
+        if node is not None:
+            node.location = source_node.location
+
+    def socket_index(sockets, socket):
+        for index, candidate in enumerate(sockets):
+            if candidate == socket:
+                return index
+        return None
+
+    for link in source_tree.links:
+        from_node = new_nodes.get(link.from_node.name)
+        to_node = new_nodes.get(link.to_node.name)
+        if from_node is None or to_node is None:
+            continue
+        from_index = socket_index(link.from_node.outputs, link.from_socket)
+        to_index = socket_index(link.to_node.inputs, link.to_socket)
+        if from_index is None or to_index is None or from_index >= len(from_node.outputs) or to_index >= len(to_node.inputs):
+            continue
+        new_link = target_tree.links.new(from_node.outputs[from_index], to_node.inputs[to_index])
+        new_link.is_muted = link.is_muted
+
+    if source_tree.nodes.active is not None:
+        target_tree.nodes.active = new_nodes.get(source_tree.nodes.active.name)
+
+    return new_nodes
+
+
+def find_template_albedo_node(template_material):
+    '''Finds the Image Texture node in a custom template material that receives each material's own albedo texture.
+    An Image Texture node labeled "Albedo" always wins. Otherwise the node is detected automatically'''
+    for node in template_material.node_tree.nodes:
+        if node.type == 'TEX_IMAGE' and node.label.strip().lower() == "albedo":
+            return node
+    return find_albedo_image_node(template_material, require_image=False)
+
+
+def apply_custom_template(material, template_material, skip_texture):
+    '''Replaces the material's node graph with a copy of the template material's node graph, while keeping the
+    material's own diffuse/albedo texture. Returns True if an albedo texture was found and carried over'''
+
+    # Detect the albedo texture before the original nodes are cleared: a texture connected to Base Color
+    # is preferred. If there is none, a texture connected to an Emission shader or slot is assumed to be it
+    albedo_image = None
+    albedo_node = find_albedo_image_node(material)
+    if albedo_node is not None:
+        albedo_image = albedo_node.image
+    if albedo_image is not None and skip_texture != "" and skip_texture in albedo_image.filepath:
+        albedo_image = None
+
+    template_albedo_node = find_template_albedo_node(template_material)
+    template_albedo_name = template_albedo_node.name if template_albedo_node is not None else None
+
+    new_nodes = clone_node_tree(template_material.node_tree, material.node_tree)
+
+    # The template's albedo slot gets this material's own texture. If the material had none, the slot is
+    # left empty rather than showing the template material's texture
+    if template_albedo_name in new_nodes:
+        new_nodes[template_albedo_name].image = albedo_image
+
+    for setting in CUSTOM_TEMPLATE_MATERIAL_SETTINGS:
+        if hasattr(template_material, setting):
+            try:
+                setattr(material, setting, getattr(template_material, setting))
+            except (TypeError, ValueError, AttributeError):
+                pass
+
+    return albedo_image is not None and template_albedo_name in new_nodes
+
+
+# MATERIAL AUDIT
+
+def image_file_is_missing(image):
+    '''Checks if an image is supposed to be loaded from a file that can no longer be found. Packed and generated images are never missing'''
+    if image.source not in {'FILE', 'SEQUENCE', 'MOVIE'} or image.packed_file is not None or image.filepath == "":
+        return False
+    return not os.path.exists(bpy.path.abspath(image.filepath, library=image.library))
+
+
+def format_name_list(names, limit=5):
+    '''Joins names into a short, readable list, e.g. "Cube, Sphere and 3 more"'''
+    names = sorted(names)
+    if len(names) > limit:
+        return ", ".join(names[:limit]) + f" and {len(names) - limit} more"
+    return ", ".join(names)
+
+
+def audit_material(material, objects):
+    '''Looks for common problems in a material, and returns a description of each one found. Only nodes that are
+    actually connected to the Material Output are checked. UV map and color attribute names are checked against
+    the given mesh objects, which should be the objects that use the material'''
+    if material.node_tree is None or len(material.node_tree.nodes) == 0:
+        return ["Has no nodes"]
+
+    problems = []
+    output_node = get_output_node(material)
+    if output_node is None:
+        problems.append("Has no Material Output node")
+    elif not any(len(node_input.links) > 0 for node_input in output_node.inputs):
+        problems.append("Nothing is connected to the Material Output node")
+
+    connected = get_connected_nodes(material)
+    for node in material.node_tree.nodes:
+        if node.name not in connected:
+            continue
+
+        # Missing images
+        if node.type == 'TEX_IMAGE':
+            if node.image is None:
+                problems.append(f'Image Texture node "{node.name}" has no image')
+            elif image_file_is_missing(node.image):
+                problems.append(f'Image "{node.image.name}" can\'t be found at: {node.image.filepath}')
+
+        # Missing UV maps. An empty name is fine - it means "use the default UV map"
+        if node.type in {'UVMAP', 'NORMAL_MAP'} or (node.type == 'TANGENT' and node.direction_type == 'UV_MAP'):
+            if node.uv_map != "":
+                missing_on = [obj.name for obj in objects if node.uv_map not in obj.data.uv_layers]
+                if len(missing_on) > 0:
+                    problems.append(f'UV map "{node.uv_map}" (node "{node.name}") doesn\'t exist on: {format_name_list(missing_on)}')
+
+        # Missing color attributes
+        elif node.type == 'VERTEX_COLOR':
+            if node.layer_name != "":
+                missing_on = [obj.name for obj in objects if node.layer_name not in obj.data.color_attributes]
+                if len(missing_on) > 0:
+                    problems.append(f'Color attribute "{node.layer_name}" (node "{node.name}") doesn\'t exist on: {format_name_list(missing_on)}')
+
+        elif node.type == 'ATTRIBUTE' and node.attribute_type == 'GEOMETRY':
+            if node.attribute_name != "":
+                missing_on = [obj.name for obj in objects if node.attribute_name not in obj.data.attributes]
+                if len(missing_on) > 0:
+                    problems.append(f'Attribute "{node.attribute_name}" (node "{node.name}") doesn\'t exist on: {format_name_list(missing_on)}')
+
+    return problems
+
+
+# TEXTURE SETS
+
+# Filename suffixes that mark a texture as the albedo of a texture set, e.g. "brick_albedo.png"
+ALBEDO_SUFFIXES = ("albedo", "diffuse", "diff", "basecolor", "base_color", "base", "color", "col", "alb", "bc", "d")
+
+# Filename suffixes of the other textures in a set, e.g. "brick_n.png". Checked in this order
+TEXTURE_SET_SUFFIXES = {
+    "Normal": ("normal", "normalgl", "normal_gl", "norm", "nrm", "nor", "nml", "n"),
+    "Roughness": ("roughness", "rough", "rgh", "r"),
+    "Metallic": ("metallic", "metalness", "metal", "mtl", "m"),
+    "Ambient Occlusion": ("ambientocclusion", "ambient_occlusion", "occlusion", "occ", "ao"),
+}
+
+TEXTURE_SUFFIX_SEPARATORS = ("_", "-", ".", " ")
+TEXTURE_FILE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".tga", ".tif", ".tiff", ".bmp", ".exr", ".hdr", ".dds", ".webp", ".jp2"}
+
+
+def get_texture_stem(name):
+    '''Returns a texture's name without its file extension, and without the ".001" suffix Blender adds to duplicate names'''
+    name = re.sub(r"\.\d{3}$", "", os.path.basename(name))
+    stem, extension = os.path.splitext(name)
+    return stem if extension.lower() in TEXTURE_FILE_EXTENSIONS else name
+
+
+def get_texture_set_base_name(albedo_stem):
+    '''Removes the albedo suffix (if any) from an albedo texture's name. "brick_albedo" and "brick" both give "brick"'''
+    lowered = albedo_stem.lower()
+    for suffix in sorted(ALBEDO_SUFFIXES, key=len, reverse=True):
+        for separator in TEXTURE_SUFFIX_SEPARATORS:
+            if lowered.endswith(separator + suffix) and len(albedo_stem) > len(suffix) + 1:
+                return albedo_stem[:-(len(suffix) + 1)]
+    return albedo_stem
+
+
+def find_texture_set(albedo_image):
+    '''Finds the textures that belong to the same texture set as the given albedo texture, going by their names.
+    Files in the albedo texture's folder are checked first, then the images already in this Blender file.
+    Returns a dictionary of map type ("Normal", "Roughness", "Metallic", "Ambient Occlusion") to image'''
+    albedo_path = bpy.path.abspath(albedo_image.filepath, library=albedo_image.library) if albedo_image.filepath != "" else ""
+    albedo_stem = get_texture_stem(albedo_path if albedo_path != "" else albedo_image.name)
+    albedo_extension = os.path.splitext(albedo_path)[1].lower()
+    base_name = get_texture_set_base_name(albedo_stem).lower()
+    if base_name == "":
+        return {}
+
+    # Texture files next to the albedo texture, by lowercase name without extension
+    directory = os.path.dirname(albedo_path)
+    files = {}
+    if directory != "" and os.path.isdir(directory):
+        for filename in sorted(os.listdir(directory)):
+            stem, extension = os.path.splitext(filename)
+            if extension.lower() not in TEXTURE_FILE_EXTENSIONS:
+                continue
+            # If the same name exists in several formats, the albedo texture's own format is preferred
+            if stem.lower() not in files or extension.lower() == albedo_extension:
+                files[stem.lower()] = os.path.join(directory, filename)
+
+    # Images already in this Blender file (this also covers packed images, which have no folder to search)
+    loaded_images = {}
+    for image in bpy.data.images:
+        if image != albedo_image:
+            loaded_images.setdefault(get_texture_stem(image.name).lower(), image)
+
+    texture_set = {}
+    for map_type, suffixes in TEXTURE_SET_SUFFIXES.items():
+        candidates = [base_name + separator + suffix for suffix in suffixes for separator in TEXTURE_SUFFIX_SEPARATORS]
+
+        for candidate in candidates:
+            if candidate in files:
+                try:
+                    texture_set[map_type] = bpy.data.images.load(files[candidate], check_existing=True)
+                    break
+                except RuntimeError:
+                    # Not a readable image file
+                    continue
+        if map_type in texture_set:
+            continue
+
+        for candidate in candidates:
+            if candidate in loaded_images:
+                texture_set[map_type] = loaded_images[candidate]
+                break
+
+    return texture_set
+
+
+def hookup_texture_set(material):
+    '''Finds the normal, roughness, metallic and ambient occlusion textures that belong to the material's albedo
+    texture, and connects them to the material's Principled BSDF. Inputs that are already connected are left alone.
+    Returns the list of map types that were connected'''
+    nodes = material.node_tree.nodes
+    links = material.node_tree.links
+
+    albedo_node = find_albedo_image_node(material)
+    if albedo_node is None:
+        return []
+
+    # Find the Principled BSDF. The one that the albedo texture feeds is preferred
+    connected = get_connected_nodes(material)
+    principled_nodes = [node for node in nodes if node.type == 'BSDF_PRINCIPLED' and node.name in connected]
+    if len(principled_nodes) == 0:
+        return []
+    principled_node = principled_nodes[0]
+    for node in principled_nodes:
+        if find_upstream_image_node(node.inputs["Base Color"]) == albedo_node:
+            principled_node = node
+            break
+
+    texture_set = find_texture_set(albedo_node.image)
+    hooked_up = []
+
+    # New texture nodes use the same texture coordinates as the albedo texture, and are stacked below it
+    vector_socket = albedo_node.inputs[0].links[0].from_socket if albedo_node.inputs[0].links else None
+    next_y = albedo_node.location.y - 300
+
+    for map_type in TEXTURE_SET_SUFFIXES:
+        image = texture_set.get(map_type)
+        if image is None:
+            continue
+
+        if map_type == "Ambient Occlusion":
+            # Ambient occlusion is multiplied onto whatever feeds the Base Color, so there has to be something there
+            base_color_input = principled_node.inputs["Base Color"]
+            if len(base_color_input.links) == 0 or any(node.label == "AO Multiply" for node in nodes):
+                continue
+        elif len(principled_node.inputs[map_type].links) > 0:
+            continue
+
+        texture_node = nodes.new(type='ShaderNodeTexImage')
+        texture_node.image = image
+        texture_node.label = map_type
+        texture_node.location = (albedo_node.location.x, next_y)
+        texture_node.interpolation = albedo_node.interpolation
+        texture_node.extension = albedo_node.extension
+        texture_node.projection = albedo_node.projection
+        if vector_socket is not None:
+            links.new(vector_socket, texture_node.inputs[0])
+
+        # These textures hold data, not colors
+        try:
+            image.colorspace_settings.name = 'Non-Color'
+        except TypeError:
+            pass
+
+        if map_type == "Normal":
+            normal_map_node = nodes.new(type='ShaderNodeNormalMap')
+            normal_map_node.location = (albedo_node.location.x + 300, next_y)
+            links.new(texture_node.outputs[0], normal_map_node.inputs["Color"])
+            links.new(normal_map_node.outputs[0], principled_node.inputs["Normal"])
+
+        elif map_type == "Ambient Occlusion":
+            base_color_socket = base_color_input.links[0].from_socket
+            mix_node = nodes.new(type='ShaderNodeMix')
+            mix_node.label = "AO Multiply"
+            mix_node.location = (albedo_node.location.x + 300, next_y)
+            mix_node.data_type = 'RGBA'
+            mix_node.blend_type = 'MULTIPLY'
+            mix_node.inputs[0].default_value = 1.0  # Set the factor to 1.0
+            links.new(base_color_socket, mix_node.inputs[6])
+            links.new(texture_node.outputs[0], mix_node.inputs[7])
+            links.new(mix_node.outputs[2], base_color_input)
+
+        else:
+            links.new(texture_node.outputs[0], principled_node.inputs[map_type])
+
+        hooked_up.append(map_type)
+        next_y -= 300
+
+    return hooked_up
+
+
+# DUPLICATE MATERIALS
+
+# Node properties that don't affect how a material renders, and are ignored when comparing materials
+NODE_PROPS_COSMETIC = {'rna_type', 'name', 'label', 'location', 'location_absolute', 'width', 'height', 'dimensions', 'select', 'hide', 'color',
+                       'use_custom_color', 'show_options', 'show_preview', 'show_texture', 'parent', 'inputs', 'outputs', 'internal_links',
+                       'warning_propagation'}
+
+# Material properties that are ignored when comparing materials (on top of the ones every datablock has, such as the name)
+MATERIAL_PROPS_NOT_COMPARED = {'rna_type', 'node_tree', 'use_nodes', 'texture_paint_images', 'texture_paint_slots', 'paint_active_slot',
+                               'paint_clone_slot', 'grease_pencil'}
+
+
+def get_image_pixel_hash(image):
+    '''Generates an MD5 hash from an image's pixels'''
+    pixels = np.empty(len(image.pixels), dtype=np.float32)
+    image.pixels.foreach_get(pixels)
+    return hashlib.md5(pixels.tobytes()).hexdigest()
+
+
+def build_image_content_keys(images):
+    '''Returns a dictionary of image to "content key". Two images get the same key only if their pixels are identical,
+    so duplicated image datablocks (e.g. "wood.png" and "wood.png.001") count as the same texture.
+    Pixels are only hashed for images that share their size with another image, to keep this fast'''
+    keys = {}
+    buckets = {}
+
+    for image in images:
+        if len(image.pixels) == 0:
+            # No pixel data (e.g. missing file) - fall back to the file path, or to the image datablock itself
+            if image.filepath != "":
+                keys[image] = ('path', os.path.normcase(bpy.path.abspath(image.filepath, library=image.library)))
+            else:
+                keys[image] = ('id', image.name_full)
+        else:
+            buckets.setdefault((tuple(image.size), image.channels, image.source), []).append(image)
+
+    for bucket_key, bucket in buckets.items():
+        if len(bucket) == 1:
+            keys[bucket[0]] = ('id', bucket[0].name_full)
+            continue
+
+        # Unmodified images loaded from the very same file don't need to be hashed twice
+        hash_by_path = {}
+        for image in bucket:
+            path = None
+            if image.filepath != "" and image.packed_file is None and not image.is_dirty:
+                path = os.path.normcase(bpy.path.abspath(image.filepath, library=image.library))
+            if path is not None and path in hash_by_path:
+                pixel_hash = hash_by_path[path]
+            else:
+                pixel_hash = get_image_pixel_hash(image)
+                if path is not None:
+                    hash_by_path[path] = pixel_hash
+            keys[image] = ('pixels', bucket_key, pixel_hash)
+
+    return keys
+
+
+def normalize_value(value):
+    '''Converts a property value into something that can be compared and hashed. Floats are rounded to hide tiny precision differences'''
+    if isinstance(value, float):
+        return round(value, 6)
+    if value is None or isinstance(value, (bool, int, str)):
+        return value
+    if isinstance(value, (set, frozenset)):
+        return tuple(sorted(value))
+    if isinstance(value, bpy.types.ID):
+        return ('ID', value.name_full)
+    try:
+        return tuple(normalize_value(item) for item in value)
+    except TypeError:
+        return repr(value)
+
+
+def get_rna_fingerprint(struct, skip, image_keys, depth=3):
+    '''Collects the property values of a Blender data structure into a nested tuple, for comparing two structures.
+    Nested structures (color ramps, curves, image settings, etc.) are followed up to the given depth'''
+    result = []
+
+    for prop in struct.bl_rna.properties:
+        identifier = prop.identifier
+        if identifier in skip or identifier.startswith("bl_"):
+            continue
+        try:
+            value = getattr(struct, identifier)
+        except (AttributeError, TypeError, ValueError):
+            continue
+
+        if prop.type == 'POINTER':
+            if value is None:
+                result.append((identifier, None))
+            elif isinstance(value, bpy.types.Image):
+                # Images are compared by content, plus the settings that change how they are read
+                content_key = image_keys.get(value, ('id', value.name_full))
+                result.append((identifier, (content_key, value.colorspace_settings.name, value.alpha_mode)))
+            elif isinstance(value, bpy.types.ID):
+                result.append((identifier, ('ID', value.name_full)))
+            elif depth > 0:
+                result.append((identifier, get_rna_fingerprint(value, {'rna_type', 'select'}, image_keys, depth - 1)))
+
+        elif prop.type == 'COLLECTION':
+            if depth > 0:
+                items = []
+                for item in value:
+                    if isinstance(item, bpy.types.ID):
+                        items.append(('ID', item.name_full))
+                    else:
+                        items.append(get_rna_fingerprint(item, {'rna_type', 'select'}, image_keys, depth - 1))
+                result.append((identifier, tuple(items)))
+
+        elif not prop.is_readonly:
+            result.append((identifier, normalize_value(value)))
+
+    return tuple(result)
+
+
+def get_material_fingerprint(material, image_keys):
+    '''Describes everything that affects how a material renders, as a nested tuple: its settings, its nodes, their values
+    and how they are connected. Two materials with the same fingerprint are interchangeable. Node names, labels, positions,
+    colors and frames are ignored. Returns None for materials that should never be merged (animated materials)'''
+    if material.animation_data is not None:
+        return None
+
+    id_props = set(bpy.types.ID.bl_rna.properties.keys())
+    settings = get_rna_fingerprint(material, id_props | MATERIAL_PROPS_NOT_COMPARED, image_keys, depth=1)
+    if bpy.app.version < (5, 0, 0):
+        settings += (('use_nodes', material.use_nodes),)
+
+    node_tree = material.node_tree
+    if node_tree is None:
+        return (settings, None)
+    if node_tree.animation_data is not None:
+        return None
+
+    signatures = {}
+    in_progress = set()
+
+    def get_node_signature(node):
+        '''A node's signature covers its own settings and, through its input links, everything upstream of it'''
+        if node.name in signatures:
+            return signatures[node.name]
+        if node.name in in_progress:
+            return ('CYCLE',)
+        in_progress.add(node.name)
+
+        inputs = []
+        for node_input in node.inputs:
+            if len(node_input.links) > 0:
+                link = node_input.links[0]
+                from_index = next((index for index, output in enumerate(link.from_node.outputs) if output == link.from_socket), -1)
+                inputs.append(('LINK', get_node_signature(link.from_node), from_index, link.is_muted))
+            elif hasattr(node_input, "default_value"):
+                inputs.append(('VALUE', normalize_value(node_input.default_value)))
+            else:
+                inputs.append(('EMPTY',))
+
+        # The output values only matter on nodes that have no inputs, such as the Value and RGB nodes
+        outputs = ()
+        if len(node.inputs) == 0:
+            outputs = tuple(normalize_value(output.default_value) for output in node.outputs if hasattr(output, "default_value"))
+
+        signature = (node.bl_idname, get_rna_fingerprint(node, NODE_PROPS_COSMETIC, image_keys), tuple(inputs), outputs)
+        # Deep graphs produce deeply nested tuples, so each signature is reduced to a short hash
+        signature = hashlib.md5(repr(signature).encode()).hexdigest()
+
+        in_progress.discard(node.name)
+        signatures[node.name] = signature
+        return signature
+
+    try:
+        # Frames are purely cosmetic
+        node_signatures = sorted(get_node_signature(node) for node in node_tree.nodes if node.bl_idname != 'NodeFrame')
+    except RecursionError:
+        return None
+
+    return (settings, tuple(node_signatures))
+
+
+def collapse_duplicate_slots(mesh, users, materials):
+    '''Merges the material slots of a mesh that hold the same material, for the given materials only. Faces assigned to a
+    removed slot are moved to the slot that is kept. "users" are all objects that use the mesh: because a slot can be linked
+    to the object instead of the mesh, two slots are only merged if they match on every one of those objects.
+    Returns the number of slots removed'''
+    slot_count = len(mesh.materials)
+    slot_materials = [[slot.material for slot in obj.material_slots] for obj in users]
+    if slot_count < 2 or any(len(obj_materials) != slot_count for obj_materials in slot_materials):
+        return 0
+
+    # Map every slot to the first slot that holds the same material
+    remap = list(range(slot_count))
+    for index in range(1, slot_count):
+        for earlier in range(index):
+            if remap[earlier] != earlier or slot_materials[0][earlier] not in materials:
+                continue
+            if all(obj_materials[earlier] is not None and obj_materials[earlier] == obj_materials[index] for obj_materials in slot_materials):
+                remap[index] = earlier
+                break
+
+    removed_slots = [index for index in range(slot_count) if remap[index] != index]
+    if len(removed_slots) == 0:
+        return 0
+
+    # Move the faces over first, then remove the emptied slots. Removing a slot shifts the faces of the slots after it
+    # down by one, so the slots are removed from the last to the first
+    if len(mesh.polygons) > 0:
+        material_indices = np.empty(len(mesh.polygons), dtype=np.int32)
+        mesh.polygons.foreach_get("material_index", material_indices)
+        material_indices = np.array(remap, dtype=np.int32)[np.clip(material_indices, 0, slot_count - 1)]
+        mesh.polygons.foreach_set("material_index", material_indices)
+
+    for index in sorted(removed_slots, reverse=True):
+        mesh.materials.pop(index=index)
+    mesh.update()
+
+    return len(removed_slots)
+
+
+# OPERATORS
+
+class MatBatchOperator:
+    '''Shared behavior for all Material Batch Tools operators. By default, an operator is only available when at least one mesh object is selected'''
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        if not any(obj.type == "MESH" for obj in context.selected_objects):
+            cls.poll_message_set("Select at least one mesh object first")
+            return False
+        return True
+
+    def error(self, message):
+        '''Reports an error to the user (Blender shows it in a pop-up) and cancels the operator'''
+        self.report({'ERROR'}, message)
+        return {'CANCELLED'}
+
+    def finish(self, message):
+        '''Reports the result to the user, in the status bar / Info editor and in a pop-up message box'''
+        self.report({'INFO'}, message.replace("\n", " "))
+        display_msg_box(message, 'Info', 'INFO')
+        return {'FINISHED'}
+
+
+def poll_active_material(cls, context):
+    '''Poll for operators that work on the active object's material, rather than on all selected objects'''
+    obj = context.active_object
+    if obj is None or obj.type != "MESH" or obj.active_material is None or obj.active_material.node_tree is None:
+        cls.poll_message_set("Select a mesh object that has a material with nodes first")
+        return False
+    return True
 
 
 # Bake Target copy operator
 
-
-class CopyBakeTargetNode(bpy.types.Operator):
+class CopyBakeTargetNode(MatBatchOperator, bpy.types.Operator):
     """Copy the currently active Image Texture node and set it as a preset for baking."""
     bl_idname = "material.copy_bake_target"
     bl_label = "Copy"
-    bl_options = {'REGISTER'}
+
+    @classmethod
+    def poll(cls, context):
+        return poll_active_material(cls, context)
 
     def execute(self, context):
+        active_node = context.active_object.active_material.node_tree.nodes.active
 
-        # Check if there's actually an active object and active material
-        if bpy.context.active_object != None and bpy.context.active_object.active_material != None:
+        # Check if the selected, active node is actually an Image Texture with an image loaded
+        if active_node is None or active_node.type != "TEX_IMAGE" or active_node.image is None:
+            return self.error(
+                "There is no active Image Texture node with an image loaded. Click on an Image Texture node to set it as active first")
 
-            if len(bpy.context.active_object.material_slots) != 0:
+        bake_node_preset["image"] = active_node.image.name
+        bake_node_preset["interpolation"] = active_node.interpolation
+        bake_node_preset["projection"] = active_node.projection
+        bake_node_preset["projection_blend"] = active_node.projection_blend
+        bake_node_preset["extension"] = active_node.extension
 
-                if len(bpy.context.active_object.active_material.node_tree.nodes) != 0:
-
-                    # Check if there's an active node
-                    if bpy.context.active_object.active_material.node_tree.nodes.active != None:
-
-                        # Check if the selected, active node is actually an Image Texture.
-                        if bpy.context.active_object.active_material.node_tree.nodes.active.type == "TEX_IMAGE":
-                            if bpy.context.active_object.active_material.node_tree.nodes.active.image != None:
-                                bake_node_preset["image"] = bpy.context.active_object.active_material.node_tree.nodes.active.image.name
-                                bake_node_preset["interpolation"] = bpy.context.active_object.active_material.node_tree.nodes.active.interpolation
-                                bake_node_preset["projection"] = bpy.context.active_object.active_material.node_tree.nodes.active.projection
-                                bake_node_preset["projection_blend"] = bpy.context.active_object.active_material.node_tree.nodes.active.projection_blend
-                                bake_node_preset["extension"] = bpy.context.active_object.active_material.node_tree.nodes.active.extension
-                    else:
-                        display_msg_box(
-                            "There is no active Image Texture node. Click on an Image Texture node to set it as active first", "Error", "ERROR")
-                else:
-                    display_msg_box(
-                        "The active material has no nodes. Select a valid material with at least one Image Texture node", "Error", "ERROR")
-            else:
-                display_msg_box(
-                    "There are no valid materials in the active mesh object", "Error", "ERROR")
-        else:
-            display_msg_box(
-                "Please select a mesh object that has at least 1 material assigned.", "Error", "ERROR")
-
+        self.report({'INFO'}, f'Copied "{active_node.image.name}" as the Bake Target.')
         return {'FINISHED'}
 
 
 # Bake Target paste operator
 
-class PasteBakeTargetNode(bpy.types.Operator):
+class PasteBakeTargetNode(MatBatchOperator, bpy.types.Operator):
     """Paste the Bake Target Node in all materials in selected objects, using the node settings previously copied with Copy button"""
     bl_idname = "material.paste_bake_target"
     bl_label = "Paste"
-    bl_options = {'REGISTER'}
 
     def execute(self, context):
-
+        props = get_props(context)
         num_processed = 0
 
-        list_of_mats = check_for_selected()
+        # Check if an image texture has actually been copied yet
+        if bake_node_preset["image"] == "":
+            return self.error("There is no currently set Bake Target. Use the Copy button first to set one.")
 
-        # Check if any objects are selected.
-        if list_of_mats != False:
+        # Check if the previously copied image texture still exists under the same name
+        bake_image = bpy.data.images.get(bake_node_preset["image"])
+        if bake_image is None:
+            return self.error("The previously copied Bake Target image texture can no longer be found.")
 
-            # Check if an image texture has actually been copied yet
-            if bake_node_preset["image"] != "":
+        materials = get_selected_materials(context)
+        if len(materials) == 0:
+            return self.error(NO_MATERIALS_MSG)
 
-                # Check if the previously copied image texture still exists under the same name
-                if bake_node_preset["image"] not in bpy.data.images.keys():
-                    display_msg_box(
-                        "The previously copied Bake Target image texture can no longer be found.", "Error", "ERROR")
-                    return {'FINISHED'}
+        for material in materials:
+            nodes = material.node_tree.nodes
 
-                # For each material in selected object
-                for mat in list_of_mats:
+            # Find the Material Output node. If none exists, look for an alternative reference node instead
+            reference_node = get_output_node(material)
+            if reference_node is None:
+                for node in nodes:
+                    if node.type in {"BSDF_PRINCIPLED", "EMISSION"}:
+                        reference_node = node
+                        break
+            if reference_node is None:
+                continue
 
-                    if not mat:
-                        continue
-                    material = bpy.data.materials.get(mat)
-                    if material is None or not material.use_nodes or material.node_tree is None:
-                        continue
-                    nodes = material.node_tree.nodes
+            # Check if Bake Target Node already exists. If so, reset it.
+            new_image_node = None
+            for node in nodes:
+                node.select = False
+                if new_image_node is None and "Bake Target Node" in node.name:
+                    new_image_node = node
 
-                    # Find Material Output node
-                    reference_node = None
-                    for node in nodes:
-                        if node.type == "OUTPUT_MATERIAL":
-                            reference_node = node
-                            break
+            if new_image_node is None:
+                # Create Image Texture node if Bake Target Node doesn't already exist
+                new_image_node = nodes.new('ShaderNodeTexImage')
 
-                    # If no Material Output node exists, look for an alternative reference node instead
-                    if reference_node is None:
-                        for node in nodes:
-                            if node.type in {"BSDF_PRINCIPLED", "EMISSION"}:
-                                reference_node = node
-                                break
+            new_image_node.image = bake_image
+            new_image_node.location = (reference_node.location[0] + 180, reference_node.location[1])
+            new_image_node.interpolation = bake_node_preset["interpolation"]
+            new_image_node.projection = bake_node_preset["projection"]
+            new_image_node.projection_blend = bake_node_preset["projection_blend"]
+            new_image_node.extension = bake_node_preset["extension"]
+            new_image_node.color = props.BakeTargetNodeColor
+            new_image_node.use_custom_color = props.BakeTargetNodeColorEnable
 
-                    # If reference node was found:
-                    if reference_node is not None:
+            new_image_node.name = "Bake Target Node"
+            new_image_node.label = "Bake Target"
+            new_image_node.select = True
+            nodes.active = new_image_node
+            num_processed += 1
 
-                        new_image_node = None
-                        bake_target_exists = False
-
-                        # Check if Bake Target Node already exists. If so, reset it.
-                        for node in nodes:
-                            node.select = False
-                            if "Bake Target Node" in node.name:
-                                new_image_node = node
-                                bake_target_exists = True
-                                break
-
-                        if not bake_target_exists:
-                            # Create Image Texture node if Bake Target Node doesn't already exist
-                            new_image_node = material.node_tree.nodes.new('ShaderNodeTexImage')
-
-                        new_image_node.image = bpy.data.images[bake_node_preset["image"]]
-                        new_image_node.location = mathutils.Vector(
-                            ((reference_node.location[0] + 180), (reference_node.location[1])))
-                        new_image_node.interpolation = bake_node_preset["interpolation"]
-                        new_image_node.projection = bake_node_preset["projection"]
-                        new_image_node.projection_blend = bake_node_preset["projection_blend"]
-                        new_image_node.extension = bake_node_preset["extension"]
-                        new_image_node.color = bpy.context.scene.MatBatchProperties.BakeTargetNodeColor
-                        new_image_node.use_custom_color = bpy.context.scene.MatBatchProperties.BakeTargetNodeColorEnable
-
-                        new_image_node.name = "Bake Target Node"
-                        new_image_node.label = "Bake Target"
-                        new_image_node.select = True
-                        material.node_tree.nodes.active = new_image_node
-                        num_processed += 1
-
-
-                display_msg_box(
-                    f'Created bake target in {num_processed} material(s).', 'Info', 'INFO')
-            
-            else:
-                display_msg_box(
-                    "There is no currently set Bake Target. Use the Copy button first to set one.", "Error", "ERROR")
-
-        return {'FINISHED'}
+        return self.finish(f'Created bake target in {num_processed} material(s).')
 
 
 # Bake Target delete operator
 
-class DeleteBakeTargetNode(bpy.types.Operator):
+class DeleteBakeTargetNode(MatBatchOperator, bpy.types.Operator):
     """Delete the Bake Target Node, if present, in all materials in selected objects"""
     bl_idname = "material.delete_bake_target"
     bl_label = "Delete"
-    bl_options = {'REGISTER'}
 
     def execute(self, context):
         num_processed = 0
-        list_of_mats = check_for_selected()
 
-        # Check if any objects are selected.
-        if list_of_mats != False:
+        # Deleting doesn't depend on a previously copied preset, so it still works after reopening the file
+        materials = get_selected_materials(context)
+        if len(materials) == 0:
+            return self.error(NO_MATERIALS_MSG)
 
-            if bake_node_preset["image"] != "":
+        for material in materials:
+            # Check if Bake Target Node already exists. If so, delete it.
+            for node in material.node_tree.nodes:
+                if "Bake Target Node" in node.name:
+                    material.node_tree.nodes.remove(node)
+                    num_processed += 1
+                    break
 
-                # For each material in selected object
-                for mat in list_of_mats:
+        return self.finish(f'Deleted {num_processed} bake target node(s).')
 
-                    # Check if Bake Target Node already exists. If so, delete it.
-                    for node in bpy.data.materials[mat].node_tree.nodes:
-                        if "Bake Target Node" in node.name:
-                            bpy.data.materials[mat].node_tree.nodes.remove(
-                                node)
-                            num_processed += 1
-                            break
-
-                display_msg_box(
-                    f'Deleted {num_processed} bake target node(s).', 'Info', 'INFO')
-            
-            else:
-                display_msg_box(
-                    "There is no currently set Bake Target. Use the Copy button first to set one", "Error", "ERROR")
-                
-        return {'FINISHED'}
 
 # Assign UV Map Node operator
 
-
-class AssignUVMapNode(bpy.types.Operator):
+class AssignUVMapNode(MatBatchOperator, bpy.types.Operator):
     """Assign a UV Map node to any Image Texture that satisfies the entered Filter, in all materials in selected objects"""
     bl_idname = "material.assign_uv_map_node"
     bl_label = "Assign UV Map Node"
-    bl_options = {'REGISTER'}
 
     def execute(self, context):
+        props = get_props(context)
         num_processed = 0
-        list_of_mats = check_for_selected()
 
-        # Check if any objects are selected.
-        if list_of_mats != False:
+        materials = get_selected_materials(context)
+        if len(materials) == 0:
+            return self.error(NO_MATERIALS_MSG)
 
-            # For each material in selected object
-            for mat in list_of_mats:
+        # Special checks for JPEG > JPG and Targa > TGA
+        format_filter = props.UVMapNodeExtensionFilter.lower()
+        format_filter = {"jpg": "jpeg", "tga": "targa"}.get(format_filter, format_filter)
 
-                nodetree = bpy.data.materials[mat].node_tree
+        for material in materials:
+            nodetree = material.node_tree
 
-                # Look for Image Texture nodes
-                for node in nodetree.nodes:
-                    new_UV_node = None
-                    reference_node = None
+            # Look for Image Texture nodes. Bake Target nodes are skipped
+            image_nodes = [node for node in nodetree.nodes if node.type == "TEX_IMAGE" and node.image and node.label != "Bake Target"]
 
-                    if node.type == "TEX_IMAGE" and node.image:
+            for node in image_nodes:
 
-                        # Skip if it's a Bake Target node
-                        if node.label == "Bake Target":
-                            continue
+                # Check if Image Texture is in the user's entered format
+                if format_filter not in node.image.file_format.lower():
+                    continue
 
-                        # Special check for JPEG > JPG
-                        if bpy.context.scene.MatBatchProperties.UVMapNodeExtensionFilter.lower() == "jpg":
-                            bpy.context.scene.MatBatchProperties.UVMapNodeExtensionFilter = "JPEG"
+                # Find the closest UV Map node already feeding this Image Texture (directly, or through other
+                # nodes such as a Mapping node). The new UV Map node takes over that node's connection
+                old_link = find_upstream_link(node, "UVMAP")
+                if old_link is not None:
+                    old_uv_node = old_link.from_node
+                    target_socket = old_link.to_socket
+                else:
+                    old_uv_node = None
+                    target_socket = node.inputs[0]
 
-                        # Special check for Targa > TGA
-                        if bpy.context.scene.MatBatchProperties.UVMapNodeExtensionFilter.lower() == "tga":
-                            bpy.context.scene.MatBatchProperties.UVMapNodeExtensionFilter = "Targa"
-                                               
-                        # Check if Image Texture is in the user's entered format
-                        if bpy.context.scene.MatBatchProperties.UVMapNodeExtensionFilter.lower() in node.image.file_format.lower() or node.image.file_format.lower() == bpy.context.scene.MatBatchProperties.UVMapNodeExtensionFilter.lower():
+                # Create new UV Map node
+                reference_node = target_socket.node
+                new_UV_node = nodetree.nodes.new("ShaderNodeUVMap")
+                new_UV_node.name = "Batch UV Map"
+                new_UV_node.uv_map = props.UVMapNodeTarget
+                new_UV_node.location = (reference_node.location[0] - 200, reference_node.location[1] - 150)
+                nodetree.links.new(new_UV_node.outputs[0], target_socket)
 
-                            # Check if Image Texture already has a node connected to it
-                            if node.inputs[0].links:
+                # Delete the old UV Map node, unless something else still uses it
+                if old_uv_node is not None and not any(len(output.links) > 0 for output in old_uv_node.outputs):
+                    nodetree.nodes.remove(old_uv_node)
 
-                                # If node connected to it is a UV Map node...
-                                if node.inputs[0].links[0].from_node.type == "UVMAP":
+                num_processed += 1
 
-                                    # Delete the old UV Map node
-                                    nodetree.nodes.remove(
-                                        node.inputs[0].links[0].from_node)
-                                    reference_node = node
-
-                                # If the Image Texture has some other kind of node connected... recursively search to find the closest UV Map node
-                                else:
-                                    foundnode = recursive_node_search(
-                                        node, "UVMAP")
-                                    if foundnode:
-                                        reference_node = foundnode.outputs[0].links[0].to_node
-                                        nodetree.nodes.remove(
-                                            foundnode)
-                                    else:
-                                        reference_node = node
-                            else:
-                                reference_node = node
-
-                            # Create new UV Map node
-                            new_UV_node = nodetree.nodes.new(
-                                "ShaderNodeUVMap")
-                            new_UV_node.name = "Batch UV Map"
-                            new_UV_node.uv_map = bpy.context.scene.MatBatchProperties.UVMapNodeTarget
-                            new_UV_node.location = mathutils.Vector(
-                                ((reference_node.location[0] - 200), (reference_node.location[1] - 150)))
-                            nodetree.links.new(
-                                new_UV_node.outputs[0], reference_node.inputs[0])
-                            num_processed += 1
-                            continue
-        display_msg_box(
-            f'Created and assigned {num_processed} UV Map node(s).', 'Info', 'INFO')
-
-        return {'FINISHED'}
+        return self.finish(f'Created and assigned {num_processed} UV Map node(s).')
 
 
 # Overwrite UV Slot Name operator
 
-class OverwriteUVSlotName(bpy.types.Operator):
+class OverwriteUVSlotName(MatBatchOperator, bpy.types.Operator):
     """Using the specified UV Map name above, this button will overwrite the name of the UV Map in the specified UV slot, in all selected objects. If UV Map slot doesn't exist, a new UV Map will be created with that name"""
     bl_idname = "object.overwrite_uv_slot_name"
     bl_label = "Overwrite UV Slot Name"
-    bl_options = {'REGISTER'}
 
     def execute(self, context):
+        props = get_props(context)
         num_processed = 0
-        # Check if any objects are selected
-        if check_for_selected(True) != False:
+        uvslot_index = int(props.UVSlotIndex)
+        uvname = props.UVMapNodeTarget
 
-            # For each selected object
-            for obj in bpy.context.selected_objects:
-                if obj.type == "MESH":
-                    mesh = obj.data
-                    uvslots = mesh.uv_layers
-                    uvslot_index = int(
-                        bpy.context.scene.MatBatchProperties.UVSlotIndex)
-                    uvname = bpy.context.scene.MatBatchProperties.UVMapNodeTarget
+        for obj in get_selected_meshes(context):
+            uvslots = obj.data.uv_layers
 
-                    counter = 0
-                    for slot in uvslots:
-                        if slot.name == uvname:
-                            if counter != uvslot_index - 1:
-                                slot.name = slot.name + ".001"
-                        else:
-                            counter += 1
+            # If another slot already uses the name, move it out of the way first
+            counter = 0
+            for slot in uvslots:
+                if slot.name == uvname:
+                    if counter != uvslot_index - 1:
+                        slot.name = slot.name + ".001"
+                else:
+                    counter += 1
 
-                    if len(uvslots) == 0 and uvslot_index == 1:
-                        uvslots.new(
-                            name=uvname)
-                    elif len(uvslots) == 1 and uvslot_index == 2:
-                        uvslots.new(
-                            name=uvname)
-                    elif len(uvslots) == 0 and uvslot_index == 2:
-                        uvslots.new(
-                            name=uvname + ".001")
-                        uvslots.new(
-                            name=uvname)
-                    elif uvslots[uvslot_index-1] != None:
-                        uvslots[uvslot_index -
-                                1].name = uvname
-                    num_processed += 1
-                    obj.data.update()
+            if len(uvslots) == 0 and uvslot_index == 1:
+                uvslots.new(name=uvname)
+            elif len(uvslots) == 1 and uvslot_index == 2:
+                uvslots.new(name=uvname)
+            elif len(uvslots) == 0 and uvslot_index == 2:
+                uvslots.new(name=uvname + ".001")
+                uvslots.new(name=uvname)
+            elif len(uvslots) >= uvslot_index:
+                uvslots[uvslot_index - 1].name = uvname
+            num_processed += 1
+            obj.data.update()
+
+        return self.finish(f'Renamed the UV map layer for {num_processed} object(s).')
 
 
-        display_msg_box(
-            f'Renamed the UV map layer for {num_processed} object(s).', 'Info', 'INFO')
+# Set UV Slot as Active operator
 
-        return {'FINISHED'}
-
-
-# Set UV Slot as Active opterator
-
-class SetUVSlotAsActive(bpy.types.Operator):
+class SetUVSlotAsActive(MatBatchOperator, bpy.types.Operator):
     """Sets the currently selected UV Slot above as the 'active' slot in all selected objects. Does not modify the UV map name"""
     bl_idname = "object.set_uv_slot_as_active"
     bl_label = "Set UV Slot as Active"
-    bl_options = {'REGISTER'}
 
     def execute(self, context):
         num_processed = 0
-        # Check if any objects are selected
-        if check_for_selected(True) != False:
+        uvslot_index = int(get_props(context).UVSlotIndex)
 
-            # For each selected object
-            desired_uv_slot = int(bpy.context.scene.MatBatchProperties.UVSlotIndex)
-            for obj in bpy.context.selected_objects:
-                if obj.type == "MESH":
-                    mesh = obj.data
-                    uvslots = mesh.uv_layers
-                    uvslot_index = int(
-                        bpy.context.scene.MatBatchProperties.UVSlotIndex)
-                    if len(uvslots) >= desired_uv_slot:
-                        uvslots.active = uvslots[uvslot_index - 1]
-                        num_processed += 1
-                    obj.data.update()
+        for obj in get_selected_meshes(context):
+            uvslots = obj.data.uv_layers
+            if len(uvslots) >= uvslot_index:
+                uvslots.active = uvslots[uvslot_index - 1]
+                num_processed += 1
+            obj.data.update()
 
+        return self.finish(f'Set the active UV slot for {num_processed} object(s).')
 
-        display_msg_box(
-            f'Set the active UV slot for {num_processed} object(s).', 'Info', 'INFO')
-        
-        return {'FINISHED'}
 
 # Assign Vertex Color to Nodes operator
 
-
-class AssignVCToNodes(bpy.types.Operator):
+class AssignVCToNodes(MatBatchOperator, bpy.types.Operator):
     """Assign the Vertex Color name above to all Color Attribute nodes, in all materials in selected objects"""
     bl_idname = "material.assign_vc_to_nodes"
     bl_label = "Assign Name to Color Nodes"
-    bl_options = {'REGISTER'}
 
     def execute(self, context):
+        vcname = get_props(context).VCName
         num_processed = 0
 
-        list_of_mats = check_for_selected()
+        materials = get_selected_materials(context)
+        if len(materials) == 0:
+            return self.error(NO_MATERIALS_MSG)
 
-        # Check if any objects are selected.
-        if list_of_mats != False:
+        for material in materials:
+            for node in material.node_tree.nodes:
+                if node.type == "VERTEX_COLOR":
+                    node.layer_name = vcname
+                elif node.type == "ATTRIBUTE":
+                    node.attribute_name = vcname
+            num_processed += 1
 
-            # For each material in the selected objects
-            for mat in list_of_mats:
+        return self.finish(f'Assigned vertex color layer in {num_processed} material(s).')
 
-                for node in bpy.data.materials[mat].node_tree.nodes:
-
-                    if node.type == "VERTEX_COLOR":
-                        node.layer_name = bpy.context.scene.MatBatchProperties.VCName
-                    elif node.type == "ATTRIBUTE":
-                        node.attribute_name = bpy.context.scene.MatBatchProperties.VCName
-                num_processed += 1
-
-        display_msg_box(
-            f'Assigned vertex color layer in {num_processed} material(s).', 'Info', 'INFO')
-        
-        return {'FINISHED'}
 
 # Rename Vertex Color Slot operator
 
-
-class RenameVertexColorSlot(bpy.types.Operator):
+class RenameVertexColorSlot(MatBatchOperator, bpy.types.Operator):
     """Rename the selected Vertex Color slot in all selected objects, using the name specified above. Objects that don't have that slot are skipped"""
     bl_idname = "object.rename_vertex_color"
     bl_label = "Rename Vertex Color Slot"
-    bl_options = {'REGISTER'}
 
     def execute(self, context):
+        props = get_props(context)
         num_processed = 0
         num_skipped = 0
+        vcslot_index = props.VCIndex - 1
 
-        # Blender 3.2 renamed "vertex colors" to "color attributes," so let's check the version beforehand
-        useColorAttributes = (bpy.app.version >= (3, 2, 0))
+        for obj in get_selected_meshes(context):
+            vcslots = obj.data.color_attributes
 
-        # Check if any objects are selected
-        if check_for_selected(True) != False:
-
-            vcslot_index = bpy.context.scene.MatBatchProperties.VCIndex - 1
-            vcname = bpy.context.scene.MatBatchProperties.VCName
-
-            # For each selected object
-            for obj in bpy.context.selected_objects:
-                if obj.type == "MESH":
-
-                    mesh = obj.data
-                    if useColorAttributes:
-                        vcslots = mesh.color_attributes
-                    else:
-                        vcslots = mesh.vertex_colors
-
-                    if len(vcslots) > vcslot_index:
-                        vcslots[vcslot_index].name = vcname
-                        num_processed += 1
-                        obj.data.update()
-                    else:
-                        num_skipped += 1
+            if len(vcslots) > vcslot_index:
+                vcslots[vcslot_index].name = props.VCName
+                num_processed += 1
+                obj.data.update()
+            else:
+                num_skipped += 1
 
         msg = f'Renamed vertex color slot in {num_processed} object(s).'
         if num_skipped > 0:
-            msg += f"\n{num_skipped} object(s) skipped - slot {bpy.context.scene.MatBatchProperties.VCIndex} doesn't exist.\nUse 'Create Vertex Color Layer(s)' to add missing slots first."
-        display_msg_box(msg, 'Info', 'INFO')
-        return {'FINISHED'}
+            msg += f"\n{num_skipped} object(s) skipped - slot {props.VCIndex} doesn't exist.\nUse 'Create Vertex Color Layer(s)' to add missing slots first."
+        return self.finish(msg)
+
 
 # Create Vertex Color Layer(s) operator
 
-class CreateVertexColorLayers(bpy.types.Operator):
+class CreateVertexColorLayers(MatBatchOperator, bpy.types.Operator):
     """Ensures every selected object has at least as many Vertex Color slots as the slot number selected above, creating placeholder layers where needed. New layers use the Domain and Data Type chosen below"""
     bl_idname = "object.create_vertex_color_layers"
     bl_label = "Create Vertex Color Layer(s)"
-    bl_options = {'REGISTER'}
 
     def execute(self, context):
+        props = get_props(context)
         num_processed = 0
         num_created = 0
+        new_domain = props.VCConvertDomain
+        new_type = props.VCConvertDataType
+        target_count = props.VCIndex
 
-        # Blender 3.2 renamed "vertex colors" to "color attributes," so let's check the version beforehand.
-        # Older versions had only one vertex color type (Byte Color / Face Corner), so the
-        # Domain and Data Type settings are ignored there
-        useColorAttributes = (bpy.app.version >= (3, 2, 0))
-
-        new_domain = bpy.context.scene.MatBatchProperties.VCConvertDomain
-        new_type = bpy.context.scene.MatBatchProperties.VCConvertDataType
-
-        # Check if any objects are selected
-        if check_for_selected(True) != False:
-
-            target_count = bpy.context.scene.MatBatchProperties.VCIndex
-
-            meshes = [obj.data for obj in bpy.context.selected_objects if obj.type == "MESH"]
+        for obj in get_selected_meshes(context):
+            mesh = obj.data
+            vcslots = mesh.color_attributes
 
             # Pad out any meshes that have fewer slots than the target count
-            for mesh in meshes:
-                if useColorAttributes:
-                    vcslots = mesh.color_attributes
-                else:
-                    vcslots = mesh.vertex_colors
+            if len(vcslots) < target_count:
+                while len(vcslots) < target_count:
+                    vcslots.new(name="Attribute", type=new_type, domain=new_domain)
+                    num_created += 1
+                num_processed += 1
+                mesh.update()
 
-                if len(vcslots) < target_count:
-                    while len(vcslots) < target_count:
-                        if useColorAttributes:
-                            vcslots.new(name="Attribute", type=new_type,
-                                        domain=new_domain)
-                        else:
-                            # Legacy vertex colors are always Byte Color / Face Corner, and max 8 layers
-                            if len(vcslots) >= 8:
-                                break
-                            vcslots.new()
-                        num_created += 1
-                    num_processed += 1
-                    mesh.update()
+            # Set the user's selected slot as the active color attribute,
+            # so it's ready to be modified (painted, converted, etc.)
+            if len(vcslots) >= target_count:
+                vcslots.active_color = vcslots[target_count - 1]
 
-        if useColorAttributes:
-            type_desc = f'{new_type} / {new_domain}'
-        else:
-            type_desc = 'BYTE_COLOR / CORNER'
-        display_msg_box(
-            f'Created {num_created} vertex color layer(s) across {num_processed} object(s),\nusing type: {type_desc}.', 'Info', 'INFO')
-        return {'FINISHED'}
+        return self.finish(
+            f'Created {num_created} vertex color layer(s) across {num_processed} object(s),\nusing type: {new_type} / {new_domain}.')
+
 
 # Convert Vertex Color operator
 
-class ConvertVertexColor(bpy.types.Operator):
+class ConvertVertexColor(MatBatchOperator, bpy.types.Operator):
     """Converts the selected Color Attribute slot in all selected objects to the Domain and Data Type chosen above. Slots that already match are skipped, as are objects that don't have the selected slot"""
     bl_idname = "object.convert_vertex_color"
     bl_label = "Convert Vertex Color Slot"
-    bl_options = {'REGISTER'}
 
     def execute(self, context):
-
-        # Blender 3.2 renamed "vertex colors" to "color attributes," and the
-        # data-preserving convert operator was added in 3.4
-        if bpy.app.version < (3, 4, 0):
-            display_msg_box(
-                f'This feature is only available in Blender 3.4 or higher.', 'Error', 'ERROR')
-            return {'FINISHED'}
-
+        props = get_props(context)
         num_processed = 0
         num_matched = 0
         num_skipped = 0
+        vcslot_index = props.VCIndex - 1
+        new_domain = props.VCConvertDomain
+        new_type = props.VCConvertDataType
 
-        # Check if any objects are selected
-        if check_for_selected(True) != False:
+        for obj in get_selected_meshes(context):
+            vcslots = obj.data.color_attributes
 
-            vcslot_index = bpy.context.scene.MatBatchProperties.VCIndex - 1
-            new_domain = bpy.context.scene.MatBatchProperties.VCConvertDomain
-            new_type = bpy.context.scene.MatBatchProperties.VCConvertDataType
+            if len(vcslots) <= vcslot_index:
+                num_skipped += 1
+                continue
 
-            # For each selected object
-            for obj in bpy.context.selected_objects:
-                if obj.type == "MESH":
+            slot = vcslots[vcslot_index]
 
-                    mesh = obj.data
-                    vcslots = mesh.color_attributes
+            # Set the user's selected slot as the active color attribute,
+            # so it's ready to be modified (painted, etc.) even if no
+            # conversion is needed
+            vcslots.active_color = slot
 
-                    if len(vcslots) > vcslot_index:
-                        slot = vcslots[vcslot_index]
+            if slot.data_type == new_type and slot.domain == new_domain:
+                num_matched += 1
+                continue
 
-                        if slot.data_type == new_type and slot.domain == new_domain:
-                            num_matched += 1
-                            continue
-
-                        # The convert operator works on the active color attribute,
-                        # and preserves both the color data and the slot's position
-                        vcslots.active_color = slot
-                        with bpy.context.temp_override(object=obj, active_object=obj, selected_objects=[obj]):
-                            bpy.ops.geometry.color_attribute_convert(
-                                domain=new_domain, data_type=new_type)
-                        num_processed += 1
-                        obj.data.update()
-                    else:
-                        num_skipped += 1
+            # The convert operator works on the active color attribute,
+            # and preserves both the color data and the slot's position
+            with context.temp_override(object=obj, active_object=obj, selected_objects=[obj]):
+                bpy.ops.geometry.color_attribute_convert(domain=new_domain, data_type=new_type)
+            num_processed += 1
+            obj.data.update()
 
         msg = f'Converted color attribute slot in {num_processed} object(s).'
         if num_matched > 0:
             msg += f'\n{num_matched} object(s) already matched the chosen combination.'
         if num_skipped > 0:
-            msg += f"\n{num_skipped} object(s) skipped - slot {bpy.context.scene.MatBatchProperties.VCIndex} doesn't exist.\nUse 'Create Vertex Color Layer(s)' to add missing slots first."
-        display_msg_box(msg, 'Info', 'INFO')
-        return {'FINISHED'}
+            msg += f"\n{num_skipped} object(s) skipped - slot {props.VCIndex} doesn't exist.\nUse 'Create Vertex Color Layer(s)' to add missing slots first."
+        return self.finish(msg)
 
 
 # Set Blend Mode operator
 
-class SetBlendMode(bpy.types.Operator):
-    """Sets the currently selected Blend Mode above as the Blend & Shadow Mode in all materials, in all selected objects"""
+class SetBlendMode(MatBatchOperator, bpy.types.Operator):
+    """Applies the currently selected Blend Mode above to all materials, in all selected objects, by setting their Render Method and alpha nodes"""
     bl_idname = "material.set_blend_mode"
     bl_label = "Set Blend Mode"
-    bl_options = {'REGISTER'}
 
     def execute(self, context):
-        alpha_mode = bpy.context.scene.MatBatchProperties.AlphaBlendMode
-        shadow_mode = bpy.context.scene.MatBatchProperties.AlphaBlendMode
-        filter_mode = bpy.context.scene.MatBatchProperties.AlphaBlendFilter
-        alpha_threshold = bpy.context.scene.MatBatchProperties.AlphaThreshold
-        principled_alpha_slot = 21 if bpy.app.version < (4, 0, 0) else 4
+        props = get_props(context)
+        alpha_mode = props.AlphaBlendMode
+        filter_mode = props.AlphaBlendFilter
         num_processed = 0
 
-        if alpha_mode == "BLEND":
-            shadow_mode = "CLIP"
+        materials = get_selected_materials(context)
+        if len(materials) == 0:
+            return self.error(NO_MATERIALS_MSG)
 
-        list_of_mats = check_for_selected()
+        for material in materials:
+            node_tree = material.node_tree
+            principled_nodes = [node for node in node_tree.nodes if node.type == "BSDF_PRINCIPLED"]
 
-        # Check if any objects are selected.
-        if list_of_mats != False:
+            # Check the filter first, before any nodes are modified
 
-            # For each material in the selected objects
-            for mat in list_of_mats:
-
-                principled_nodes = []
-                for node in bpy.data.materials[mat].node_tree.nodes:
-                    if node.type == "BSDF_PRINCIPLED":
-                        principled_nodes.append(node)
-
-                # Check the filter first, before any nodes are modified
-
-                # Filter 1 - Principled BSDF with Alpha
-                passes_filter = True
-                if filter_mode == "PRINCIPLEDNODE":
-                    passes_filter = False
-                    for node in principled_nodes:
-                        if len(node.inputs[principled_alpha_slot].links) > 0 or node.inputs[principled_alpha_slot].default_value < 1.0:
-                            passes_filter = True
-                            break
-
-                # Filter 2 - Transparent BSDF
-                elif filter_mode == "TRANSPARENTNODE":
-                    passes_filter = False
-                    for node in bpy.data.materials[mat].node_tree.nodes:
-                        if node.type == "BSDF_TRANSPARENT":
-                            passes_filter = True
-                            break
-
-                if not passes_filter:
+            # Filter 1 - Principled BSDF with Alpha
+            if filter_mode == "PRINCIPLEDNODE":
+                if not any(len(node.inputs["Alpha"].links) > 0 or node.inputs["Alpha"].default_value < 1.0 for node in principled_nodes):
                     continue
 
-                # Opaque means no transparency - always disconnect the Principled BSDF's Alpha input and reset it
-                if alpha_mode == "OPAQUE":
-                    node_tree = bpy.data.materials[mat].node_tree
-                    for node in principled_nodes:
-                        if len(node.inputs[principled_alpha_slot].links) > 0:
-                            node_tree.links.remove(
-                                node.inputs[principled_alpha_slot].links[0])
-                        node.inputs[principled_alpha_slot].default_value = 1.0
+            # Filter 2 - Transparent BSDF
+            elif filter_mode == "TRANSPARENTNODE":
+                if not any(node.type == "BSDF_TRANSPARENT" for node in node_tree.nodes):
+                    continue
 
-                    # Also collapse any Mix Shader + Transparent BSDF setup (e.g. Emission-based
-                    # transparency): connect the other mixed shader directly to the Mix Shader's
-                    # target, then delete the Mix Shader and Transparent BSDF nodes
-                    for mix_node in [n for n in node_tree.nodes if n.type == 'MIX_SHADER']:
-                        transparent_node = None
-                        kept_socket = None
-                        for socket in [mix_node.inputs[1], mix_node.inputs[2]]:
-                            if socket.links:
-                                from_link = socket.links[0]
-                                if from_link.from_node.type == 'BSDF_TRANSPARENT' and transparent_node is None:
-                                    transparent_node = from_link.from_node
-                                else:
-                                    kept_socket = from_link.from_socket
-                        if transparent_node is None or kept_socket is None:
-                            continue
-                        for link in list(mix_node.outputs[0].links):
-                            node_tree.links.new(kept_socket, link.to_socket)
-                        node_tree.nodes.remove(mix_node)
-                        # Keep the Transparent BSDF if something else still uses it
-                        if not any(len(output.links) > 0 for output in transparent_node.outputs):
-                            node_tree.nodes.remove(transparent_node)
+            # Opaque means no transparency - always disconnect the Principled BSDF's Alpha input and reset it
+            if alpha_mode == "OPAQUE":
+                for node in principled_nodes:
+                    alpha_input = node.inputs["Alpha"]
+                    if len(alpha_input.links) > 0:
+                        node_tree.links.remove(alpha_input.links[0])
+                    alpha_input.default_value = 1.0
 
-                update_alpha_settings(mat, alpha_mode, shadow_mode, alpha_threshold)
-                num_processed += 1
+                # Also collapse any Mix Shader + Transparent BSDF setup (e.g. Emission-based
+                # transparency): connect the other mixed shader directly to the Mix Shader's
+                # target, then delete the Mix Shader and Transparent BSDF nodes
+                for mix_node in [n for n in node_tree.nodes if n.type == 'MIX_SHADER']:
+                    transparent_node = None
+                    kept_socket = None
+                    for socket in [mix_node.inputs[1], mix_node.inputs[2]]:
+                        if socket.links:
+                            from_link = socket.links[0]
+                            if from_link.from_node.type == 'BSDF_TRANSPARENT' and transparent_node is None:
+                                transparent_node = from_link.from_node
+                            else:
+                                kept_socket = from_link.from_socket
+                    if transparent_node is None or kept_socket is None:
+                        continue
+                    for link in list(mix_node.outputs[0].links):
+                        node_tree.links.new(kept_socket, link.to_socket)
+                    node_tree.nodes.remove(mix_node)
+                    # Keep the Transparent BSDF if something else still uses it
+                    if not any(len(output.links) > 0 for output in transparent_node.outputs):
+                        node_tree.nodes.remove(transparent_node)
 
-        display_msg_box(
-            f'Updated alpha settings for {str(num_processed)} material(s).', 'Info', 'INFO')
-        return {'FINISHED'}
+            update_alpha_settings(material, alpha_mode, props.AlphaThreshold)
+            num_processed += 1
+
+        return self.finish(f'Updated alpha settings for {num_processed} material(s).')
 
 
 # Copy Node Settings operator
 
-class SetAsTemplateNode(bpy.types.Operator):
+class SetAsTemplateNode(MatBatchOperator, bpy.types.Operator):
     """Stores the currently active, selected node as a template"""
     bl_idname = "material.set_as_template_node"
     bl_label = "Set as Template Node"
-    bl_options = {'REGISTER'}
+
+    @classmethod
+    def poll(cls, context):
+        return poll_active_material(cls, context)
 
     def execute(self, context):
+        props = get_props(context)
+        active_material = context.active_object.active_material
+        active_node = active_material.node_tree.nodes.active
 
-        global node_unify_settings
+        if active_node is None:
+            return self.error("There is no active node. Click on a node to set one as active")
 
-        node_unify_settings = {
-            "name": "",
-            "type": "",
-            "material": ""
-        }
+        # Stored in the scene (not just in memory), so the template survives reloading the file
+        props.SavedNodeName = active_node.name
+        props.SavedNodeType = active_node.bl_label
+        props.SavedNodeMaterial = active_material.name
 
-        # Check if there's an active object
-        if bpy.context.active_object != None:
-
-            # Check if there's an active node
-            if bpy.context.active_object.active_material.node_tree.nodes.active != None:
-
-                active_node = bpy.context.active_object.active_material.node_tree.nodes.active
-
-                node_unify_settings["name"] = active_node.name
-                node_unify_settings["type"] = active_node.type
-                node_unify_settings["material"] = bpy.context.active_object.active_material.name
-                bpy.context.scene.MatBatchProperties.SavedNodeName = active_node.name
-                bpy.context.scene.MatBatchProperties.SavedNodeType = active_node.bl_label
-            else:
-                display_msg_box(
-                    "There is no active node. Click on a node to set one as active", "Error", "ERROR")
-        else:
-            display_msg_box(
-                "There is no active mesh object. Click on a mesh object to set one as active", "Error", "ERROR")
-
+        self.report({'INFO'}, f'Set "{active_node.name}" as the template node.')
         return {'FINISHED'}
 
 
 # Unify Node Settings operator
 
-class UnifyNodeSettings(bpy.types.Operator):
+class UnifyNodeSettings(MatBatchOperator, bpy.types.Operator):
     """Searches for all nodes of the same type, in all materials on selected objects, and copies the template node's settings into those other nodes' settings. The original template node is not modified and must still exist"""
     bl_idname = "material.unify_node_settings"
     bl_label = "Unify Node Settings"
-    bl_options = {'REGISTER'}
 
     def execute(self, context):
+        props = get_props(context)
         num_processed = 0
-        node_type = node_unify_settings["type"]
 
-        # Check if template node's material still exists:
-        if bpy.data.materials.get(node_unify_settings["material"]) != None:
+        # Check if there are any previously copied node settings
+        if props.SavedNodeName == "":
+            return self.error("You haven't set a template yet. Use the Set as Template button to set one.")
 
-            # Check if template node still exists:
-            if bpy.data.materials[node_unify_settings["material"]].node_tree.nodes.get(node_unify_settings["name"]) != None:
+        # Check if template node's material still exists
+        template_material = bpy.data.materials.get(props.SavedNodeMaterial)
+        if template_material is None or template_material.node_tree is None:
+            return self.error(
+                "The template node's parent material no longer exists. Use the Set as Template button to set a new one")
 
-                template_node = bpy.data.materials[node_unify_settings["material"]
-                                                   ].node_tree.nodes[node_unify_settings["name"]]
+        # Check if template node still exists
+        template_node = template_material.node_tree.nodes.get(props.SavedNodeName)
+        if template_node is None:
+            return self.error("The template node no longer exists. Use the Set as Template button to set a new one")
 
-                list_of_mats = check_for_selected()
+        materials = get_selected_materials(context)
+        if len(materials) == 0:
+            return self.error(NO_MATERIALS_MSG)
 
-                # Check if any objects are selected.
-                if list_of_mats != False:
+        label_filter = props.UnifyFilterLabel
 
-                    # Check if there are any previously copied node settings
-                    if node_unify_settings["name"] != "":
+        for material in materials:
 
-                        # Special operations for curve nodes - storing template curve data for later
-                        template_curve_data = [[],[],[],[]]
-                        template_curve_handle_types = [[],[],[],[]]
-                        if 'CURVE' in template_node.type:
-                            curve_index = 0
-                            for curve in template_node.mapping.curves:
-                                for point in curve.points:
-                                    template_curve_data[curve_index].append(tuple(point.location))
-                                    template_curve_handle_types[curve_index].append(point.handle_type)
-                                curve_index += 1
+            # Find nodes of the saved type. If a Label Filter was specified, the node's label must match it
+            valid_nodes = [node for node in material.node_tree.nodes
+                           if node.type == template_node.type and node != template_node
+                           and (label_filter == "" or node.label == label_filter)]
 
-                        # Special operations for color ramp nodes - storing template gradient data for later
-                        template_ramp_data = []
-                        if 'VALTORGB' in template_node.type:
-                            for stop in template_node.color_ramp.elements:
-                                template_ramp_data.append((stop.position, tuple(stop.color)))
+            if len(valid_nodes) > 0:
+                num_processed += 1
 
-                        # For each material in the selected objects
-                        for mat in list_of_mats:
+            for node in valid_nodes:
+                copy_node_settings(template_node, node)
 
-                            valid_nodes = []
+        return self.finish(f'Applied unified node settings in {num_processed} material(s).')
 
-                            for node in bpy.data.materials[mat].node_tree.nodes:
-
-                                # Check if node is of the saved type
-                                if node.type == node_type:
-
-                                    # Check if a Label Filter was specified
-                                    if bpy.context.scene.MatBatchProperties.UnifyFilterLabel != "":
-                                        if node.label == bpy.context.scene.MatBatchProperties.UnifyFilterLabel:
-                                            valid_nodes.append(node)
-                                        else:
-                                            continue
-
-                                    else:
-                                        valid_nodes.append(node)
-
-                            if len(valid_nodes) > 0:
-                                num_processed += 1
-
-                            for node in valid_nodes:
-
-                                # Copy and paste inputs from template node
-                                input_counter = 0
-
-                                for i in node.inputs:
-
-                                    if hasattr(i, "default_value") and hasattr(template_node.inputs[input_counter], "default_value"):
-
-                                        i.default_value = template_node.inputs[
-                                            input_counter].default_value
-                                        input_counter += 1
-
-                                # Copy and paste properties from template node, but exclude the properties contained in a "do not use" list
-                                property_list = list(
-                                    template_node.bl_rna.properties.keys())
-                                new_property_list = list()
-
-                                do_not_use = ['rna_type', 'type', 'location', 'location_absolute', 'width', 'width_hidden', 'height', 'dimensions', 'name', 'label', 'inputs', 'outputs', 'internal_links', 'parent', 'use_custom_color', 'color', 'select', 'show_options',
-                                              'show_preview', 'hide', 'mute', 'show_texture', 'bl_idname', 'bl_label', 'bl_description', 'bl_icon', 'bl_static_type', 'bl_width_default', 'bl_width_min', 'bl_width_max', 'bl_height_default', 'bl_height_min', 'bl_height_max', 'image']
-
-                                for prop in property_list:
-                                    if prop not in do_not_use:
-                                        if node.is_property_readonly(prop) == False:
-                                            new_property_list.append(
-                                                prop)
-
-                                for prop in new_property_list:
-                                    setattr(
-                                        node, prop, getattr(template_node, prop))
-
-                                # Special operations for curve nodes - copying template curve data over
-                                if 'CURVE' in template_node.type and 'CURVE' in node.type:
-                                    curve_index = 0
-                                    for curve in node.mapping.curves:
-
-                                        # Clear the existing points first
-                                        point_count = len(curve.points)
-                                        for index in list(range(0,point_count)):
-                                            try:
-                                                curve.points.remove(curve.points[index])
-                                            except:
-                                                continue
-
-                                        # Check if the point counts are the same. If not, we need to add new points
-                                        point_count_difference = abs(len(curve.points) - len(template_curve_data[curve_index]))
-                                        if point_count_difference > 0:
-                                            for index in range(0, point_count_difference):
-                                                curve.points.new(1,1)
-
-                                        point_index = 0
-                                        for point in curve.points:
-                                            point.location = template_curve_data[curve_index][point_index]
-                                            point.handle_type = template_curve_handle_types[curve_index][point_index]
-                                            point_index += 1
-
-                                        curve_index += 1
-                                    node.mapping.use_clip = template_node.mapping.use_clip
-                                    node.mapping.clip_min_x = template_node.mapping.clip_min_x
-                                    node.mapping.clip_min_y = template_node.mapping.clip_min_y
-                                    node.mapping.clip_max_x = template_node.mapping.clip_max_x
-                                    node.mapping.clip_max_y = template_node.mapping.clip_max_y
-                                    node.mapping.update()
-
-                                # Special operations for color ramp nodes - copying template gradient data over
-                                if 'VALTORGB' in template_node.type and 'VALTORGB' in node.type:
-                                    # Clear the existing points first
-                                    stop_count = len(node.color_ramp.elements)
-                                    for index in list(range(0,stop_count)):
-                                        try:
-                                            node.color_ramp.elements.remove(node.color_ramp.elements[index])
-                                        except:
-                                            continue
-
-                                    # Check if the stop counts are the same. If not, we need to add new points.
-                                    stop_count_difference = abs(len(node.color_ramp.elements) - len(template_ramp_data))
-                                    if stop_count_difference > 0:
-                                        for index in range(0,stop_count_difference):
-                                            node.color_ramp.elements.new(1.0)
-
-                                    stop_index = 0
-                                    for stop in node.color_ramp.elements:
-                                        stop.position = template_ramp_data[stop_index][0]
-                                        stop.color = template_ramp_data[stop_index][1]
-                                        stop_index += 1
-
-                                    node.color_ramp.color_mode = template_node.color_ramp.color_mode
-                                    node.color_ramp.hue_interpolation = template_node.color_ramp.hue_interpolation
-                                    node.color_ramp.elements.update()
-
-                    else:
-                        display_msg_box(
-                            "You haven't set a a template yet. Use the Set as Template button to set one.", "Error", "ERROR")
-                        return {'FINISHED'}
-            else:
-                display_msg_box(
-                    "The template node no longer exists. Use the Set as Template button set a new one", "Error", "ERROR")
-                return {'FINISHED'}
-        else:
-            display_msg_box(
-                "The template node's parent material no longer exists. Use the Set as Template button set a new one", "Error", "ERROR")
-            return {'FINISHED'}
-        
-        display_msg_box(
-            f'Applied unified node settings in {num_processed} material(s).', 'Info', 'INFO')
-        return {'FINISHED'}
 
 # Shader Switch operator
 
-
-class SwitchShader(bpy.types.Operator):
+class SwitchShader(MatBatchOperator, bpy.types.Operator):
     """Finds all Principled BSDF or Emission shader nodes, in all materials in all selected objects, and switches them to the shader selected above"""
     bl_idname = "material.switch_shader"
     bl_label = "Switch Shader"
-    bl_options = {'REGISTER'}
 
     def execute(self, context):
-
         num_processed = 0
-        list_of_mats = check_for_selected()
 
-        # Check if any objects are selected.
-        if list_of_mats != False:
+        materials = get_selected_materials(context)
+        if len(materials) == 0:
+            return self.error(NO_MATERIALS_MSG)
 
-            old_shader_type = None
-            target_shader_type = bpy.context.scene.MatBatchProperties.SwitchShaderTarget
+        target_shader_type = get_props(context).SwitchShaderTarget
 
-            if target_shader_type == "EMISSION":  # If user wants to switch to Emission
-                old_shader_type = "BSDF_PRINCIPLED"
-            else:
-                old_shader_type = "EMISSION"
+        if target_shader_type == "EMISSION":  # If user wants to switch to Emission
+            old_shader_type = "BSDF_PRINCIPLED"
+            new_shader_idname = "ShaderNodeEmission"
+        else:
+            old_shader_type = "EMISSION"
+            new_shader_idname = "ShaderNodeBsdfPrincipled"
 
-            # For each material in the selected objects
-            for mat in list_of_mats:
+        for material in materials:
+            nodes = material.node_tree.nodes
+            links = material.node_tree.links
 
-                material = bpy.data.materials[mat]
+            # Find the other shader(s). If none are found, this material is left alone
+            old_shaders = [node for node in nodes if node.type == old_shader_type]
 
-                # Find the other shader
-                old_shaders = []
-                for node in bpy.data.materials[mat].node_tree.nodes:
-                    if node.type == old_shader_type:
-                        old_shaders.append(node)
-                        break
+            for old_shader in old_shaders:
+                color_input = tuple(old_shader.inputs[0].default_value)
+                input_socket = old_shader.inputs[0].links[0].from_socket if old_shader.inputs[0].links else None
+                output_sockets = [link.to_socket for link in old_shader.outputs[0].links]
 
-                # If the old shader wasn't found, skip this material and continue to the next material
-                if len(old_shaders) == 0:
-                    continue
+                # Create new shader, and place it in the old shader's location
+                new_shader = nodes.new(new_shader_idname)
+                new_shader.location = old_shader.location
+                if input_socket is not None:
+                    links.new(input_socket, new_shader.inputs[0])
+                for output_socket in output_sockets:
+                    links.new(new_shader.outputs[0], output_socket)
 
-                # If opposite shader was found:
-                else:
+                # Restore the original color input
+                new_shader.inputs[0].default_value = color_input
 
-                    for old_shader in old_shaders:
+                nodes.remove(old_shader)
+                num_processed += 1
 
-                        color_input = old_shader.inputs[0].default_value
-                        new_shader = None
-                        input_node_socket = None
-                        output_node_socket = None
+        return self.finish(f'Switched shader in {num_processed} material(s).')
 
-                        if len(old_shader.inputs[0].links) > 0:
-                            input_node_socket = old_shader.inputs[0].links[0].from_socket
-                        if len(old_shader.outputs[0].links) > 0:
-                            output_node_socket = old_shader.outputs[0].links[0].to_socket
-
-                        # Create new shader
-                        if target_shader_type == "BSDF_PRINCIPLED":
-                            new_shader = bpy.data.materials[mat].node_tree.nodes.new(
-                                "ShaderNodeBsdfPrincipled")
-
-                        if target_shader_type == "EMISSION":
-                            new_shader = bpy.data.materials[mat].node_tree.nodes.new(
-                                "ShaderNodeEmission")
-
-                        # Place the new shader in the old shader's location
-                        new_shader.location = old_shader.location
-                        if len(old_shader.inputs[0].links) > 0:
-                            material.node_tree.links.new(
-                                new_shader.inputs[0], input_node_socket)
-                        if len(old_shader.outputs[0].links) > 0:
-                            material.node_tree.links.new(
-                                output_node_socket, new_shader.outputs[0])
-
-                        # Restore the original color input
-                        new_shader.inputs[0].default_value = color_input
-
-                        material.node_tree.nodes.remove(old_shader)
-                        num_processed += 1
-
-        display_msg_box(
-            f'Switched shader in {num_processed} material(s).', 'Info', 'INFO')
-
-        return {'FINISHED'}
 
 # Apply Material Template operator
 
-class ApplyMatTemplate(bpy.types.Operator):
+class ApplyMatTemplate(MatBatchOperator, bpy.types.Operator):
     """Applies the selected material template, to all materials in all selected objects, while attempting to retain the albedo image texture if one exists"""
     bl_idname = "material.apply_mat_template"
     bl_label = "Apply Material Template"
-    bl_options = {'REGISTER'}
 
     def execute(self, context):
-
+        props = get_props(context)
         num_processed = 0
-        list_of_mats = check_for_selected()
-        useColorAttributes = bpy.app.version >= (3, 2, 0)
-        mix_node_type = "ShaderNodeMixRGB" if bpy.app.version < (3, 4, 0) else "ShaderNodeMix"
-        principled_alpha_slot = 21 if bpy.app.version < (4, 0, 0) else 4
-
-        # Check if any objects are selected.
-        if list_of_mats != False:
-
-            target_template = bpy.context.scene.MatBatchProperties.Template
-            skip_texture = bpy.context.scene.MatBatchProperties.SkipTexture
-        
-            # Map each material to the first selected mesh object that uses it,
-            # so UV map and vertex color names can be read from that object
-            mat_to_obj = {}
-            for obj in bpy.context.selected_objects:
-                if obj.type == "MESH":
-                    for slot in obj.material_slots:
-                        if slot.material and slot.material.name not in mat_to_obj:
-                            mat_to_obj[slot.material.name] = obj
-
-            # For each material in the selected objects
-            for mat in list_of_mats:
-
-                obj = mat_to_obj.get(mat)
-                if obj is None:
-                    continue
-
-                material = bpy.data.materials[mat]
-                        
-                if bpy.app.version < (6, 0, 0):
-                    material.use_nodes = True
-
-                if material:
-
-                    if bpy.app.version < (6, 0, 0):
-                        if material.use_nodes == False:
-                            continue
-
-                    match target_template:
-
-                        case "ECT":
-
-                            if bpy.app.version >= (4, 2, 0):
-                                material.surface_render_method = 'DITHERED'
-                            else:
-                                material.blend_method = 'OPAQUE'
-
-                            # Store the color of the existing Principled BSDF or Emissive node (if any)
-                            stored_color = None
-                            for node in material.node_tree.nodes:
-                                if node.type == 'BSDF_PRINCIPLED' or node.type == 'EMISSION':
-                                    if is_node_connected(material, node):
-                                        stored_color = tuple(node.inputs[0].default_value)
-                                        break
-
-                            # Store the image of the existing image texture node (if any)
-                            stored_image = None
-                            for node in material.node_tree.nodes:
-                                if node.type == 'TEX_IMAGE' and node.image:
-                                    stored_image = node.image
-                                    break
-
-                            # Clear existing nodes
-                            material.node_tree.nodes.clear()
-                            if stored_image != None:
-                                if skip_texture != "":
-                                    if skip_texture in stored_image.filepath:
-                                        stored_image = None
-
-                            # Create necessary nodes
-                            uv_map_node = None
-                            img_tex_node = None
-                            mix_color_node = None
-                            if stored_image != None:
-                                uv_map_node = material.node_tree.nodes.new(type='ShaderNodeUVMap')
-                                img_texture_node = material.node_tree.nodes.new(type='ShaderNodeTexImage')
-                                mix_color_node = material.node_tree.nodes.new(type=mix_node_type)
-                                if "MixRGB" not in mix_node_type:
-                                    mix_color_node.data_type = 'RGBA'
-                                mix_color_node.blend_type = 'MULTIPLY'
-                                mix_color_node.inputs[0].default_value = 1.0  # Set the factor to 1.0
-                                img_texture_node.image = stored_image
-                                if len(obj.data.uv_layers) > 0:
-                                    uv_map_node.uv_map = obj.data.uv_layers[0].name
-                            color_attr_node = material.node_tree.nodes.new(type='ShaderNodeVertexColor')
-                            emission_node = material.node_tree.nodes.new(type='ShaderNodeEmission')
-                            material_output_node = material.node_tree.nodes.new(type='ShaderNodeOutputMaterial')
-
-                            # Copy the original base color over
-                            if stored_color != None:
-                                emission_node.inputs[0].default_value = stored_color
-
-                            # Arrange nodes for clarity
-                            if stored_image != None:
-                                img_texture_node.location = (-500, 0)
-                                mix_color_node.location = (-200, 100)
-                                uv_map_node.location = (-700, 0)
-                            color_attr_node.location = (-400, 150)
-                            emission_node.location = (0, 100)
-                            material_output_node.location = (200, 100)
-
-                            # Add correct Vertex Color name
-                            if useColorAttributes:
-                                if len(obj.data.color_attributes) > 0:
-                                    color_attr_node.layer_name = obj.data.color_attributes[0].name
-                            else:
-                                if len(obj.data.vertex_colors) > 0:
-                                    color_attr_node.layer_name = obj.data.vertex_colors[0].name
-
-                            # Link nodes
-                            links = material.node_tree.links
-                            if stored_image != None:
-                                if "MixRGB" not in mix_node_type:
-                                    links.new(img_texture_node.outputs[0], mix_color_node.inputs[7])
-                                    links.new(color_attr_node.outputs[0], mix_color_node.inputs[6])
-                                    links.new(mix_color_node.outputs[2], emission_node.inputs[0])
-                                else:
-                                    links.new(img_texture_node.outputs[0], mix_color_node.inputs[2])
-                                    links.new(color_attr_node.outputs[0], mix_color_node.inputs[1])
-                                    links.new(mix_color_node.outputs[0], emission_node.inputs[0])
-                                links.new(emission_node.outputs[0], material_output_node.inputs[0])
-                                links.new(uv_map_node.outputs[0], img_texture_node.inputs[0])
-                            else:
-                                links.new(color_attr_node.outputs[0], emission_node.inputs[0])
-                                links.new(emission_node.outputs[0], material_output_node.inputs[0])
-
-                        case "EC":
-
-                            if bpy.app.version >= (4, 2, 0):
-                                material.surface_render_method = 'DITHERED'
-                            else:
-                                material.blend_method = 'OPAQUE'
-
-                            # Store the color of the existing Principled BSDF or Emissive node (if any)
-                            stored_color = None
-                            for node in material.node_tree.nodes:
-                                if node.type == 'BSDF_PRINCIPLED' or node.type == 'EMISSION':
-                                    if is_node_connected(material, node):
-                                        stored_color = tuple(node.inputs[0].default_value)
-                                        break
-                                    
-                            # Clear existing nodes
-                            material.node_tree.nodes.clear()
-
-                            # Create necessary nodes
-                            color_attr_node = material.node_tree.nodes.new(type='ShaderNodeVertexColor')
-                            emission_node = material.node_tree.nodes.new(type='ShaderNodeEmission')
-                            material_output_node = material.node_tree.nodes.new(type='ShaderNodeOutputMaterial')
-
-                            # Copy the original base color over
-                            if stored_color != None:
-                                emission_node.inputs[0].default_value = stored_color
-
-                            # Arrange nodes for clarity
-                            color_attr_node.location = (-200, 100)
-                            emission_node.location = (0, 100)
-                            material_output_node.location = (200, 100)
-
-                            # Add correct Vertex Color name
-                            if useColorAttributes:
-                                if len(obj.data.color_attributes) > 0:
-                                    color_attr_node.layer_name = obj.data.color_attributes[0].name
-                            else:
-                                if len(obj.data.vertex_colors) > 0:
-                                    color_attr_node.layer_name = obj.data.vertex_colors[0].name
-
-                            # Link nodes
-                            links = material.node_tree.links
-                            links.new(color_attr_node.outputs[0], emission_node.inputs[0])
-                            links.new(emission_node.outputs[0], material_output_node.inputs[0])
-
-                        case "ACCT":
-
-                            if bpy.app.version >= (4, 2, 0):
-                                material.surface_render_method = 'DITHERED'
-                            else:
-                                material.blend_method = 'CLIP'
-                                    
-                            # Store the color of the existing Principled BSDF or Emissive node (if any)
-                            stored_color = None
-                            for node in material.node_tree.nodes:
-                                if node.type == 'BSDF_PRINCIPLED' or node.type == 'EMISSION':
-                                    if is_node_connected(material, node):
-                                        stored_color = tuple(node.inputs[0].default_value)
-                                        break
-                                    
-                            # Store the image of the existing image texture node (if any)
-                            stored_image = None
-                            for node in material.node_tree.nodes:
-                                if node.type == 'TEX_IMAGE' and node.image:
-                                    stored_image = node.image
-                                    break
-
-                            # Clear existing nodes
-                            material.node_tree.nodes.clear()
-                            if stored_image != None:
-                                if skip_texture != "":
-                                    if skip_texture in stored_image.filepath:
-                                        stored_image = None
-
-                            # Create necessary nodes
-                            if stored_image is not None:
-                                uv_map_node = material.node_tree.nodes.new(type='ShaderNodeUVMap')
-                                img_texture_node = material.node_tree.nodes.new(type='ShaderNodeTexImage')
-                                mix_color_node = material.node_tree.nodes.new(type=mix_node_type)
-                                if "MixRGB" not in mix_node_type:
-                                    mix_color_node.data_type = 'RGBA'
-                                mix_color_node.blend_type = 'MULTIPLY'
-                                mix_color_node.inputs[0].default_value = 1.0  # Set the factor to 1.0
-                                img_texture_node.image = stored_image
-                                if len(obj.data.uv_layers) > 0:
-                                    uv_map_node.uv_map = obj.data.uv_layers[0].name
-
-                            color_attr_node = material.node_tree.nodes.new(type='ShaderNodeVertexColor')
-                            emission_node = material.node_tree.nodes.new(type='ShaderNodeEmission')
-                            material_output_node = material.node_tree.nodes.new(type='ShaderNodeOutputMaterial')
-                            mix_shader_node = material.node_tree.nodes.new(type='ShaderNodeMixShader')
-                            transparent_node = material.node_tree.nodes.new(type='ShaderNodeBsdfTransparent')
-
-                            material.alpha_threshold = 0.5
-
-                            # Add correct Vertex Color name
-                            if useColorAttributes:
-                                if len(obj.data.color_attributes) > 0:
-                                    color_attr_node.layer_name = obj.data.color_attributes[0].name
-                            else:
-                                if len(obj.data.vertex_colors) > 0:
-                                    color_attr_node.layer_name = obj.data.vertex_colors[0].name
-
-                            # Copy the original base color over
-                            if stored_color != None:
-                                emission_node.inputs[0].default_value = stored_color
-
-                            # Arrange nodes for clarity
-                            if stored_image is not None:
-                                uv_map_node.location = (-700, 0)
-                                img_texture_node.location = (-500, 0)
-                                mix_color_node.location = (-200, 100)
-
-                            color_attr_node.location = (-400, 150)
-                            emission_node.location = (0, 100)
-                            mix_shader_node.location = (200, 100)
-                            transparent_node.location = (0, -100)
-                            material_output_node.location = (400, 100)
-
-                            # Link nodes
-                            links = material.node_tree.links
-                            if stored_image is not None:
-                                links.new(uv_map_node.outputs[0], img_texture_node.inputs[0])
-                                links.new(img_texture_node.outputs[0], mix_color_node.inputs[2])
-
-                                if "MixRGB" not in mix_node_type:
-                                    links.new(img_texture_node.outputs[0], mix_color_node.inputs[7])
-                                    links.new(color_attr_node.outputs[0], mix_color_node.inputs[6])
-                                    links.new(mix_color_node.outputs[2], emission_node.inputs[0])
-                                else:
-                                    links.new(img_texture_node.outputs[0], mix_color_node.inputs[2])
-                                    links.new(color_attr_node.outputs[0], mix_color_node.inputs[1])
-                                    links.new(mix_color_node.outputs[0], emission_node.inputs[0])
-                            else:
-                                links.new(color_attr_node.outputs[0], emission_node.inputs[0])
-                                links.new(emission_node.outputs[0], material_output_node.inputs[0])
-
-                            # Mix Shader links
-                            links.new(emission_node.outputs[0], mix_shader_node.inputs[2])
-                            links.new(transparent_node.outputs[0], mix_shader_node.inputs[1])
-                            if stored_image is not None:
-                                links.new(img_texture_node.outputs[1], mix_shader_node.inputs[0])
-                            links.new(mix_shader_node.outputs[0], material_output_node.inputs[0])
-
-                            # Blender 4.2 got rid of the alpha clip setting, so we use the Math node instead
-                            if bpy.app.version >= (4, 2, 0):
-                                material.surface_render_method = 'DITHERED'
-                                greaterthan_node = material.node_tree.nodes.new(type='ShaderNodeMath')
-                                greaterthan_node.operation = 'GREATER_THAN'
-                                greaterthan_node.location = (-200,-140)
-                                if stored_image is not None:
-                                    links.new(img_texture_node.outputs[1], greaterthan_node.inputs[0])
-                                links.new(greaterthan_node.outputs[0], mix_shader_node.inputs[0])
-                            else:
-                                material.blend_method = "CLIP"
-
-
-                        case "ACT":
-
-                            material.blend_method = "BLEND"
-
-                            # Store the color of the existing Principled BSDF or Emissive node (if any)
-                            stored_color = None
-                            for node in material.node_tree.nodes:
-                                if node.type == 'BSDF_PRINCIPLED' or node.type == 'EMISSION':
-                                    if is_node_connected(material, node):
-                                        stored_color = tuple(node.inputs[0].default_value)
-                                        break
-
-                            # Store the image of the existing image texture node (if any)
-                            stored_image = None
-                            for node in material.node_tree.nodes:
-                                if node.type == 'TEX_IMAGE' and node.image:
-                                    stored_image = node.image
-                                    break
-
-                            # Clear existing nodes
-                            material.node_tree.nodes.clear()
-                            if stored_image != None:
-                                if skip_texture != "":
-                                    if skip_texture in stored_image.filepath:
-                                        stored_image = None
-
-                            # Create necessary nodes
-                            if stored_image is not None:
-                                uv_map_node = material.node_tree.nodes.new(type='ShaderNodeUVMap')
-                                img_texture_node = material.node_tree.nodes.new(type='ShaderNodeTexImage')
-                                mix_color_node = material.node_tree.nodes.new(type=mix_node_type)
-                                if "MixRGB" not in mix_node_type:
-                                    mix_color_node.data_type = 'RGBA'
-                                mix_color_node.blend_type = 'MULTIPLY'
-                                mix_color_node.inputs[0].default_value = 1.0  # Set the factor to 1.0
-                                img_texture_node.image = stored_image
-                                if len(obj.data.uv_layers) > 0:
-                                    uv_map_node.uv_map = obj.data.uv_layers[0].name
-
-                            color_attr_node = material.node_tree.nodes.new(type='ShaderNodeVertexColor')
-                            emission_node = material.node_tree.nodes.new(type='ShaderNodeEmission')
-                            material_output_node = material.node_tree.nodes.new(type='ShaderNodeOutputMaterial')
-                            add_shader_node = material.node_tree.nodes.new(type='ShaderNodeAddShader')
-                            transparent_node = material.node_tree.nodes.new(type='ShaderNodeBsdfTransparent')
-
-                            # Copy the original base color over
-                            if stored_color != None:
-                                emission_node.inputs[0].default_value = stored_color
-
-                            # Add correct Vertex Color name
-                            if useColorAttributes:
-                                if len(obj.data.color_attributes) > 0:
-                                    color_attr_node.layer_name = obj.data.color_attributes[0].name
-                            else:
-                                if len(obj.data.vertex_colors) > 0:
-                                    color_attr_node.layer_name = obj.data.vertex_colors[0].name
-
-                            # Arrange nodes for clarity
-                            if stored_image is not None:
-                                uv_map_node.location = (-700, 0)
-                                img_texture_node.location = (-500, 0)
-                                mix_color_node.location = (-200, 100)
-
-                            color_attr_node.location = (-400, 150)
-                            emission_node.location = (0, 100)
-                            add_shader_node.location = (200, 100)
-                            transparent_node.location = (0, -100)
-                            material_output_node.location = (400, 100)
-
-                            # Link nodes
-                            links = material.node_tree.links
-                            if stored_image is not None:
-                                links.new(uv_map_node.outputs[0], img_texture_node.inputs[0])
-                                links.new(img_texture_node.outputs[0], mix_color_node.inputs[2])
-
-                                if "MixRGB" not in mix_node_type:
-                                    links.new(img_texture_node.outputs[0], mix_color_node.inputs[7])
-                                    links.new(color_attr_node.outputs[0], mix_color_node.inputs[6])
-                                    links.new(mix_color_node.outputs[2], emission_node.inputs[0])
-                                else:
-                                    links.new(img_texture_node.outputs[0], mix_color_node.inputs[2])
-                                    links.new(color_attr_node.outputs[0], mix_color_node.inputs[1])
-                                    links.new(mix_color_node.outputs[0], emission_node.inputs[0])
-                            else:
-                                links.new(color_attr_node.outputs[0], emission_node.inputs[0])
-                                links.new(emission_node.outputs[0], material_output_node.inputs[0])
-
-                            # Additive links
-                            links.new(emission_node.outputs[0], add_shader_node.inputs[0])
-                            links.new(transparent_node.outputs[0], add_shader_node.inputs[1])
-                            links.new(add_shader_node.outputs[0], material_output_node.inputs[0])
-
-                        case "AC":
-
-                            material.blend_method = "BLEND"
-
-                            # Store the color of the existing Principled BSDF or Emissive node (if any)
-                            stored_color = None
-                            for node in material.node_tree.nodes:
-                                if node.type == 'BSDF_PRINCIPLED' or node.type == 'EMISSION':
-                                    if is_node_connected(material, node):
-                                        stored_color = tuple(node.inputs[0].default_value)
-                                        break
-
-                            # Clear existing nodes
-                            material.node_tree.nodes.clear()
-
-                            # Create necessary nodes
-                            color_attr_node = material.node_tree.nodes.new(type='ShaderNodeVertexColor')
-                            emission_node = material.node_tree.nodes.new(type='ShaderNodeEmission')
-                            material_output_node = material.node_tree.nodes.new(type='ShaderNodeOutputMaterial')
-                            add_shader_node = material.node_tree.nodes.new(type='ShaderNodeAddShader')
-                            transparent_node = material.node_tree.nodes.new(type='ShaderNodeBsdfTransparent')
-
-                            # Add correct Vertex Color name
-                            if useColorAttributes:
-                                if len(obj.data.color_attributes) > 0:
-                                    color_attr_node.layer_name = obj.data.color_attributes[0].name
-                            else:
-                                if len(obj.data.vertex_colors) > 0:
-                                    color_attr_node.layer_name = obj.data.vertex_colors[0].name
-
-                            # Copy the original base color over
-                            if stored_color != None:
-                                emission_node.inputs[0].default_value = stored_color
-
-                            # Arrange nodes for clarity
-                            color_attr_node.location = (-200, 100)
-                            emission_node.location = (0, 100)
-                            add_shader_node.location = (200, 100)
-                            transparent_node.location = (0, -100)
-                            material_output_node.location = (400, 100)
-
-                            # Link nodes
-                            links = material.node_tree.links
-                            links.new(color_attr_node.outputs[0], emission_node.inputs[0])
-                            links.new(emission_node.outputs[0], material_output_node.inputs[0])
-
-                            # Additive links
-                            links.new(emission_node.outputs[0], add_shader_node.inputs[0])
-                            links.new(transparent_node.outputs[0], add_shader_node.inputs[1])
-                            links.new(add_shader_node.outputs[0], material_output_node.inputs[0])
-
-                        case "PT":
-
-                            if bpy.app.version >= (4, 2, 0):
-                                material.surface_render_method = 'DITHERED'
-                            else:
-                                material.blend_method = 'OPAQUE'
-                            uses_transparency = False
-                            has_alpha_channel = True
-
-                            # Store the color of the existing Principled BSDF or Emission node (if any)
-                            stored_color = None
-                            for node in material.node_tree.nodes:
-                                if node.type == 'BSDF_PRINCIPLED' or node.type == 'EMISSION':
-                                    if is_node_connected(material, node):
-                                        stored_color = tuple(node.inputs[0].default_value)
-                                        break
-                                    
-                            # Store the image of the existing image texture node (if any)
-                            stored_image = None
-                            for node in material.node_tree.nodes:
-                                if node.type == 'TEX_IMAGE' and node.image:
-                                    stored_image = node.image
-
-                                    # Check if the found texture (if any) was being used for transparency previously
-                                    for output in node.outputs:
-                                        if output.links:
-                                            for link in output.links:
-                                                if (link.to_node.type == "BSDF_PRINCIPLED" and link.to_socket.identifier == "Alpha") or (link.to_node.type == "MIX_SHADER" and link.to_socket.identifier == "Fac") or (link.to_node.type == "MATH" and link.to_node.operation == "GREATER_THAN"):
-                                                    uses_transparency = True
-                                                    has_alpha_channel = True if output.identifier == "Alpha" else False
-                                                    break
-                                    break
-
-                            nodes = material.node_tree.nodes
-                            links = material.node_tree.links
-
-                            nodes.clear()
-
-                            # Create nodes: UV Map, Image Texture, Principled BSDF, Material Output
-                            if stored_image != None:
-                                uv_map_node = nodes.new(type='ShaderNodeUVMap')
-                                img_tex_node = nodes.new(type='ShaderNodeTexImage')
-                                if len(obj.data.uv_layers) > 0:
-                                    uv_map_node.uv_map = obj.data.uv_layers[0].name
-                                img_tex_node.image = stored_image
-                            principled_node = nodes.new(type='ShaderNodeBsdfPrincipled')
-                            material_output_node = nodes.new(type='ShaderNodeOutputMaterial')
-
-                            # Copy the original base color over
-                            if stored_color != None:
-                                principled_node.inputs[0].default_value = stored_color
-
-                            # Set positions for the nodes
-                            if stored_image != None:
-                                uv_map_node.location = (-700, 0)
-                                img_tex_node.location = (-500, 0)
-                            principled_node.location = (-200, 0)
-                            material_output_node.location = (100, 0)
-
-                            # Create links between nodes
-                            if stored_image != None:
-                                links.new(uv_map_node.outputs[0], img_tex_node.inputs[0])
-                                links.new(img_tex_node.outputs[0], principled_node.inputs[0])
-                            links.new(principled_node.outputs[0], material_output_node.inputs[0])
-
-                            if uses_transparency:
-                                # Blender 4.0 moved the # of the Principled BSDF's Alpha input
-                                links.new(img_tex_node.outputs[1 if has_alpha_channel else 0],principled_node.inputs[principled_alpha_slot])
-
-                                if bpy.app.version >= (4, 2, 0):
-                                    material.surface_render_method = 'DITHERED'
-                                    greaterthan_node = material.node_tree.nodes.new(type='ShaderNodeMath')
-                                    greaterthan_node.operation = "GREATER_THAN"
-                                    greaterthan_node.location = (-377, -83)
-                                    img_tex_node.location = (-655, 0)
-                                    uv_map_node.location = (-854, 0)
-                                    links.new(img_tex_node.outputs[1], greaterthan_node.inputs[0])
-                                    links.new(greaterthan_node.outputs[0], principled_node.inputs[4])
-                                else:
-                                    material.blend_method = "CLIP"
-                                    material.alpha_threshold = 0.5
-
-                        case "PC":
-                            if bpy.app.version >= (4, 2, 0):
-                                material.surface_render_method = 'DITHERED'
-                            else:
-                                material.blend_method = 'OPAQUE'
-
-                            # Store the color of the existing Principled BSDF or Emissive node (if any)
-                            stored_color = None
-                            for node in material.node_tree.nodes:
-                                if node.type == 'BSDF_PRINCIPLED' or node.type == 'EMISSION':
-                                    if is_node_connected(material, node):
-                                        stored_color = tuple(node.inputs[0].default_value)
-                                        break
-                                    
-                            nodes = material.node_tree.nodes
-                            links = material.node_tree.links
-
-                            nodes.clear()
-
-                            # Create nodes: Color Attribute, Principled BSDF, Material Output
-                            color_attr_node = nodes.new(type='ShaderNodeVertexColor')
-                            principled_node = nodes.new(type='ShaderNodeBsdfPrincipled')
-                            material_output_node = nodes.new(type='ShaderNodeOutputMaterial')
-
-                            # Copy the original base color over
-                            if stored_color != None:
-                                principled_node.inputs[0].default_value = stored_color
-
-                            # Add correct Vertex Color name
-                            if useColorAttributes:
-                                if len(obj.data.color_attributes) > 0:
-                                    color_attr_node.layer_name = obj.data.color_attributes[0].name
-                            else:
-                                if len(obj.data.vertex_colors) > 0:
-                                    color_attr_node.layer_name = obj.data.vertex_colors[0].name
-
-                            # Set positions for the nodes
-                            color_attr_node.location = (-400, 0)
-                            principled_node.location = (-200, 0)
-                            material_output_node.location = (100, 0)
-
-                            # Create links between nodes
-                            links.new(color_attr_node.outputs[0], principled_node.inputs[0])
-                            links.new(principled_node.outputs[0], material_output_node.inputs[0])
-
-                        case "HDRT":
-
-                            if bpy.app.version >= (4, 2, 0):
-                                material.surface_render_method = 'BLENDED'
-                            else:
-                                material.blend_method = 'OPAQUE'
-
-                            # Store the color of the existing Principled BSDF or Emissive node (if any)
-                            stored_color = None
-                            for node in material.node_tree.nodes:
-                                if node.type == 'BSDF_PRINCIPLED' or node.type == 'EMISSION':
-                                    if is_node_connected(material, node):
-                                        stored_color = tuple(node.inputs[0].default_value)
-                                        break
-                                    
-                            # Store the image of the existing image texture node (if any)
-                            stored_image = None
-                            stored_hdr_image = None
-
-                            for node in material.node_tree.nodes:
-                                if node.type == 'TEX_IMAGE' and node.image:
-                                    # An extra check to make sure we're not using the HDR texture as the albedo
-                                    if not ('light_' in node.image.name_full or '_light' in node.image.name_full or 'OPEN_EXR' in node.image.file_format or 'HDR' in node.image.file_format or 'lightmap' in node.image.name_full):
-                                        if is_node_connected(material, node):
-                                            stored_image = node.image
-                                            break
-
-                            for node in material.node_tree.nodes:
-                                if node.type == 'TEX_IMAGE' and node.image:
-                                    # Find the HDR texture in the material and store it, if one was already present 
-                                    if 'light_' in node.image.name_full or '_light' in node.image.name_full or 'OPEN_EXR' in node.image.file_format or 'HDR' in node.image.file_format or 'lightmap' in node.image.name_full:
-                                        stored_hdr_image = node.image
-                                        break
-
-                            # Clear existing nodes and check if the designated "skipped texture" was stored
-                            material.node_tree.nodes.clear()
-                            if stored_image != None:
-                                if skip_texture != "":
-                                    if skip_texture in stored_image.filepath:
-                                        stored_image = None
-
-                            # Create necessary nodes
-                            uv_map_node = None
-                            uv_hdr_map_node = None
-                            img_tex_node = None
-                            mix_color_node = None
-                            hdr_tex_node = material.node_tree.nodes.new(type='ShaderNodeTexImage')
-                            uv_hdr_map_node = material.node_tree.nodes.new(type='ShaderNodeUVMap')
-                            if stored_image != None:
-                                uv_map_node = material.node_tree.nodes.new(type='ShaderNodeUVMap')
-                                img_tex_node = material.node_tree.nodes.new(type='ShaderNodeTexImage')
-                                mix_color_node = material.node_tree.nodes.new(type=mix_node_type)
-                                if "MixRGB" not in mix_node_type:
-                                    mix_color_node.data_type = 'RGBA'
-                                mix_color_node.blend_type = 'MULTIPLY'
-                                if "MIX_RGB" in mix_color_node.type:
-                                    mix_color_node.use_clamp = False
-                                else:
-                                    mix_color_node.clamp_factor = False
-                                    mix_color_node.clamp_result = False
-                                mix_color_node.inputs[0].default_value = 1.0  # Set the factor to 1.0
-                                img_tex_node.image = stored_image
-                                img_tex_node.label = "Albedo"
-                                if len(obj.data.uv_layers) > 0:
-                                    uv_map_node.uv_map = obj.data.uv_layers[0].name
-                            emission_node = material.node_tree.nodes.new(type='ShaderNodeEmission')
-                            material_output_node = material.node_tree.nodes.new(type='ShaderNodeOutputMaterial')
-
-                            # Copy the original base color over
-                            if stored_color != None:
-                                emission_node.inputs[0].default_value = stored_color
-
-                            # Arrange nodes for clarity
-                            if stored_image != None:
-                                img_tex_node.location = (-500, 0)
-                                mix_color_node.location = (-200, 100)
-                                uv_map_node.location = (-700, 0)
-                            hdr_tex_node.location = (-500, 350)
-                            uv_hdr_map_node.location = (hdr_tex_node.location.x - 200, hdr_tex_node.location.y)
-                            emission_node.location = (0, 100)
-                            material_output_node.location = (200, 100)
-
-                            # Look for an HDR texture already stored in this Blender file, if one wasn't found earlier
-                            if stored_hdr_image != None:
-                                hdr_tex_node.image = stored_hdr_image
-                            else:
-                                for searched_img in bpy.data.images:
-                                    if 'OPEN_EXR' in searched_img.file_format or 'HDR' in searched_img.file_format or 'lightmap' in searched_img.name_full:
-                                        hdr_tex_node.image = searched_img
-                            hdr_tex_node.label = "HDR Lightmap"
-                            uv_hdr_map_node.uv_map = "lightmap"
-                            uv_hdr_map_node.label = "HDR UV"
-                            if uv_map_node is not None:
-                                uv_map_node.label = "Albedo UV"
-
-                            # Link nodes
-                            links = material.node_tree.links
-
-                            print(f"\nStored image is: {stored_image}")
-                            if stored_image != None:
-                                if "MixRGB" not in mix_node_type:
-                                    links.new(img_tex_node.outputs[0], mix_color_node.inputs[6])
-                                    links.new(hdr_tex_node.outputs[0], mix_color_node.inputs[7])
-                                    links.new(mix_color_node.outputs[2], emission_node.inputs[0])
-                                else:
-                                    links.new(img_tex_node.outputs[0], mix_color_node.inputs[1])
-                                    links.new(hdr_tex_node.outputs[0], mix_color_node.inputs[2])
-                                    links.new(mix_color_node.outputs[0], emission_node.inputs[0])
-                                links.new(emission_node.outputs[0], material_output_node.inputs[0])
-                                links.new(uv_map_node.outputs[0], img_tex_node.inputs[0])
-                            else:
-                                links.new(hdr_tex_node.outputs[0], emission_node.inputs[0])
-                                links.new(emission_node.outputs[0], material_output_node.inputs[0])
-                            links.new(uv_hdr_map_node.outputs[0], hdr_tex_node.inputs[0])
-
-                        case "HDRTA":
-
-                            if bpy.app.version >= (4, 2, 0):
-                                material.surface_render_method = 'BLENDED'
-                            else:
-                                material.blend_method = 'OPAQUE'
-
-                            # Store the color of the existing Principled BSDF or Emissive node (if any)
-                            stored_color = None
-                            for node in material.node_tree.nodes:
-                                if node.type == 'BSDF_PRINCIPLED' or node.type == 'EMISSION':
-                                    if is_node_connected(material, node):
-                                        stored_color = tuple(node.inputs[0].default_value)
-                                        break
-                                    
-                            # Store the image of the existing image texture node (if any)
-                            stored_image = None
-                            stored_hdr_image = None
-
-                            for node in material.node_tree.nodes:
-                                if node.type == 'TEX_IMAGE' and node.image:
-                                    # An extra check to make sure we're not using the HDR texture as the albedo
-                                    if not ('light_' in node.image.name_full or '_light' in node.image.name_full or 'OPEN_EXR' in node.image.file_format or 'HDR' in node.image.file_format or 'lightmap' in node.image.name_full):
-                                        if is_node_connected(material, node):
-                                            stored_image = node.image
-                                            break
-
-                            for node in material.node_tree.nodes:
-                                if node.type == 'TEX_IMAGE' and node.image:
-                                    # Find the HDR texture in the material and store it, if one was already present 
-                                    if 'light_' in node.image.name_full or '_light' in node.image.name_full or 'OPEN_EXR' in node.image.file_format or 'HDR' in node.image.file_format or 'lightmap' in node.image.name_full:
-                                        stored_hdr_image = node.image
-                                        break
-
-                            # Clear existing nodes and check if the designated "skipped texture" was stored
-                            material.node_tree.nodes.clear()
-                            if stored_image != None:
-                                if skip_texture != "":
-                                    if skip_texture in stored_image.filepath:
-                                        stored_image = None
-
-                            # Create necessary nodes
-                            uv_map_node = None
-                            uv_hdr_map_node = None
-                            img_tex_node = None
-                            mix_color_node = None
-                            hdr_tex_node = material.node_tree.nodes.new(type='ShaderNodeTexImage')
-                            uv_hdr_map_node = material.node_tree.nodes.new(type='ShaderNodeUVMap')
-                            if stored_image != None:
-                                uv_map_node = material.node_tree.nodes.new(type='ShaderNodeUVMap')
-                                img_tex_node = material.node_tree.nodes.new(type='ShaderNodeTexImage')
-                                mix_color_node = material.node_tree.nodes.new(type=mix_node_type)
-                                if "MixRGB" not in mix_node_type:
-                                    mix_color_node.data_type = 'RGBA'
-                                mix_color_node.blend_type = 'MULTIPLY'
-                                if "MIX_RGB" in mix_color_node.type:
-                                    mix_color_node.use_clamp = False
-                                else:
-                                    mix_color_node.clamp_factor = False
-                                    mix_color_node.clamp_result = False
-                                mix_color_node.inputs[0].default_value = 1.0  # Set the factor to 1.0
-                                img_tex_node.image = stored_image
-                                if len(obj.data.uv_layers) > 0:
-                                    uv_map_node.uv_map = obj.data.uv_layers[0].name
-                            emission_node = material.node_tree.nodes.new(type='ShaderNodeEmission')
-                            material_output_node = material.node_tree.nodes.new(type='ShaderNodeOutputMaterial')
-
-                            mix_shader_node = material.node_tree.nodes.new(type='ShaderNodeMixShader')
-                            transparent_node = material.node_tree.nodes.new(type='ShaderNodeBsdfTransparent')
-
-                            material.alpha_threshold = 0.5
-
-                            # Copy the original base color over
-                            if stored_color != None:
-                                emission_node.inputs[0].default_value = stored_color
-
-                            # Arrange nodes for clarity
-                            if stored_image != None:
-                                img_tex_node.location = (-500, 0)
-                                mix_color_node.location = (-200, 100)
-                                uv_map_node.location = (-700, 0)
-                            hdr_tex_node.location = (-500, 350)
-                            uv_hdr_map_node.location = (hdr_tex_node.location.x - 200, hdr_tex_node.location.y)
-                            emission_node.location = (0, 100)
-                            material_output_node.location = (500, 100)
-                            mix_shader_node.location = (200, 100)
-                            transparent_node.location = (0, -100)
-
-                            # Look for an HDR texture already stored in this Blender file, if one wasn't found earlier
-                            if stored_hdr_image != None:
-                                hdr_tex_node.image = stored_hdr_image
-                            else:
-                                for searched_img in bpy.data.images:
-                                    if 'OPEN_EXR' in searched_img.file_format or 'HDR' in searched_img.file_format or 'lightmap' in searched_img.name_full:
-                                        hdr_tex_node.image = searched_img
-                            hdr_tex_node.label = "HDR Lightmap"
-                            uv_hdr_map_node.uv_map = "lightmap"
-                            uv_hdr_map_node.label = "HDR UV"
-                            if uv_map_node is not None:
-                                uv_map_node.label = "Albedo UV"
-
-                            # Link nodes
-                            links = material.node_tree.links
-
-                            print(f"\nStored image is: {stored_image}")
-                            if stored_image != None:
-                                if "MixRGB" not in mix_node_type:
-                                    links.new(img_tex_node.outputs[0], mix_color_node.inputs[6])
-                                    links.new(hdr_tex_node.outputs[0], mix_color_node.inputs[7])
-                                    links.new(mix_color_node.outputs[2], emission_node.inputs[0])
-                                else:
-                                    links.new(img_tex_node.outputs[0], mix_color_node.inputs[1])
-                                    links.new(hdr_tex_node.outputs[0], mix_color_node.inputs[2])
-                                    links.new(mix_color_node.outputs[0], emission_node.inputs[0])
-                                links.new(emission_node.outputs[0], material_output_node.inputs[0])
-                                links.new(uv_map_node.outputs[0], img_tex_node.inputs[0])
-                            else:
-                                links.new(hdr_tex_node.outputs[0], emission_node.inputs[0])
-                                links.new(emission_node.outputs[0], material_output_node.inputs[0])
-                            links.new(uv_hdr_map_node.outputs[0], hdr_tex_node.inputs[0])
-
-                            # Mix Shader links
-                            links.new(emission_node.outputs[0], mix_shader_node.inputs[2])
-                            links.new(transparent_node.outputs[0], mix_shader_node.inputs[1])
-                            if stored_image is not None:
-                                links.new(img_tex_node.outputs[1], mix_shader_node.inputs[0])
-                            links.new(mix_shader_node.outputs[0], material_output_node.inputs[0])
-
-                        case "PP":
-                            node_tree = material.node_tree
-
-                            uv_map_nodes = [node for node in node_tree.nodes if node.type == 'UVMAP']
-
-                            for uv_map_node in uv_map_nodes:
-                                connections = [link.to_socket for link in uv_map_node.outputs[0].links]
-
-                                # Create a Separate XYZ node
-                                separate_xyz_node = node_tree.nodes.new(type='ShaderNodeSeparateXYZ')
-                                separate_xyz_node.label = "Ping Pong Separate"
-                                separate_xyz_node.location = uv_map_node.location.x, uv_map_node.location.y + 200
-                                node_tree.links.new(uv_map_node.outputs[0], separate_xyz_node.inputs[0])
-
-                                # Create the first Math node
-                                math_node_1 = node_tree.nodes.new(type='ShaderNodeMath')
-                                math_node_1.operation = 'PINGPONG'
-                                math_node_1.label = "Ping Pong X"
-                                math_node_1.inputs[1].default_value = 1.0
-                                math_node_1.location = separate_xyz_node.location.x + 200, separate_xyz_node.location.y
-                                node_tree.links.new(separate_xyz_node.outputs[0], math_node_1.inputs[0])
-
-                                # Create the second Math node
-                                math_node_2 = node_tree.nodes.new(type='ShaderNodeMath')
-                                math_node_2.operation = 'PINGPONG'
-                                math_node_2.label = "Ping Pong Y"
-                                math_node_2.inputs[1].default_value = 1.0
-                                math_node_2.location = separate_xyz_node.location.x + 200, separate_xyz_node.location.y - 100
-                                node_tree.links.new(separate_xyz_node.outputs[1], math_node_2.inputs[0])
-
-                                # Create the Combine XYZ node
-                                combine_xyz_node = node_tree.nodes.new(type='ShaderNodeCombineXYZ')
-                                combine_xyz_node.location = math_node_1.location.x + 200, (math_node_1.location.y + math_node_2.location.y) / 2
-                                combine_xyz_node.label = "Ping Pong Combine"
-                                combine_xyz_node.inputs[2].default_value = 0.0
-                                node_tree.links.new(math_node_1.outputs['Value'], combine_xyz_node.inputs[0])
-                                node_tree.links.new(math_node_2.outputs['Value'], combine_xyz_node.inputs[1])
-
-                                # Reconnect the original connections to the Combine XYZ node
-                                for socket in connections:
-                                    node_tree.links.new(combine_xyz_node.outputs['Vector'], socket)
-
-                        case "NO_PP":
-                            node_tree = material.node_tree
-
-                            pp_separate_nodes = [node for node in node_tree.nodes if node.label == 'Ping Pong Separate']
-
-                            for pp_separate_node in pp_separate_nodes:
-                                in_node = pp_separate_node.inputs[0].links[0].from_node
-                                pp_x_node = pp_separate_node.outputs[0].links[0].to_node
-                                pp_y_node = pp_separate_node.outputs[1].links[0].to_node
-                                pp_combine_node = pp_x_node.outputs[0].links[0].to_node
-                                out_nodes = [link.to_node for link in pp_combine_node.outputs[0].links]
-
-                                # Reconnect the original connections to the Combine XYZ node
-                                for out_node in out_nodes:
-                                    node_tree.links.new(in_node.outputs[0], out_node.inputs[0])
-
-                                # Remove Ping Pong nodes
-                                node_tree.nodes.remove(pp_x_node)
-                                node_tree.nodes.remove(pp_y_node)
-                                node_tree.nodes.remove(pp_combine_node)
-                                node_tree.nodes.remove(pp_separate_node)
-
-                    num_processed += 1
+        target_template = props.Template
+        skip_texture = props.SkipTexture
+
+        materials = get_selected_materials(context, create_node_trees=True)
+        if len(materials) == 0:
+            return self.error(NO_MATERIALS_MSG)
+
+        # Map each material to the first selected mesh object that uses it,
+        # so UV map and vertex color names can be read from that object
+        mat_to_obj = {}
+        for obj in get_selected_meshes(context):
+            for slot in obj.material_slots:
+                if slot.material is not None and slot.material not in mat_to_obj:
+                    mat_to_obj[slot.material] = obj
+
+        # The custom template needs a template material that still exists and has nodes
+        custom_template = props.CustomTemplateMaterial
+        num_textures_kept = 0
+        if target_template == "CUSTOM":
+            if custom_template is None:
+                return self.error(
+                    "No custom template has been set yet. Use the 'Set Active Material as Template' button, or pick a material in the Custom Template field")
+            if custom_template.node_tree is None:
+                return self.error(f'The custom template material "{custom_template.name}" has no nodes.')
+            # The template material itself is never modified
+            materials = [material for material in materials if material != custom_template]
+            if len(materials) == 0:
+                return self.error("The only selected material is the custom template itself. Select objects with other materials to apply it to")
+
+        for material in materials:
+            if target_template == "PP":
+                apply_mirror_uv(material)
+            elif target_template == "NO_PP":
+                remove_mirror_uv(material)
+            elif target_template == "CUSTOM":
+                if apply_custom_template(material, custom_template, skip_texture):
+                    num_textures_kept += 1
+            else:
+                apply_shading_template(material, mat_to_obj[material], target_template, skip_texture)
+            num_processed += 1
+
+        if target_template == "CUSTOM":
+            return self.finish(
+                f'Applied custom template "{custom_template.name}" to {num_processed} material(s).\nKept the albedo texture in {num_textures_kept} of them.')
+        return self.finish(f'Applied template to {num_processed} material(s).')
+
+
+# Set Custom Template operator
+
+class SetCustomTemplate(MatBatchOperator, bpy.types.Operator):
+    """Sets the active material as the Custom Template. Its node setup can then be applied to other materials with the 'Custom Template' option"""
+    bl_idname = "material.set_custom_template"
+    bl_label = "Set Active Material as Template"
+
+    @classmethod
+    def poll(cls, context):
+        return poll_active_material(cls, context)
+
+    def execute(self, context):
+        material = context.active_object.active_material
+        get_props(context).CustomTemplateMaterial = material
+
+        albedo_node = find_template_albedo_node(material)
+        if albedo_node is not None:
+            self.report({'INFO'}, f'Set "{material.name}" as the custom template. Albedo texture slot: node "{albedo_node.name}".')
         else:
-            return {'FINISHED'}
-        
-        display_msg_box(
-            f'Applied template to {num_processed} material(s).', 'Info', 'INFO')
-
+            self.report({'WARNING'}, f'Set "{material.name}" as the custom template. It has no Image Texture node, so no albedo textures will be kept.')
         return {'FINISHED'}
+
 
 # Find Active Face Texture operator
 
-class FindActiveFaceTexture(bpy.types.Operator):
+class FindActiveFaceTexture(MatBatchOperator, bpy.types.Operator):
     """Finds the diffuse texture assigned to the current active face, and selects it in the Image Editor"""
     bl_idname = "image.find_active_diffuse"
     bl_label = "Find Active Face Texture"
-    bl_options = {'REGISTER'}
+
+    @classmethod
+    def poll(cls, context):
+        return poll_active_material(cls, context)
 
     def execute(self, context):
+        material = get_active_face_material(context.active_object)
+        if material is None or material.node_tree is None:
+            return self.error('The active face has no material with nodes assigned to it.')
 
-        list_of_mats = check_for_selected()
+        diffuse = find_diffuse_node(material)
+        if diffuse is None:
+            return self.error(
+                'No texture was found. Make sure the active object has at least 1 material, with at least 1 texture assigned to it. Then go into Edit mode and select a face, then try running the operation again')
 
-        # Check if any objects are selected.
-        if list_of_mats != False:
-
-            # Get the active object
-            obj = bpy.context.active_object
-            if obj.type == "MESH":
-
-                # Get active material
-                mat = obj.active_material
-
-                node_tree = mat.node_tree
-
-                # Find the diffuse image texture node
-                diffuse = None
-
-                for node in node_tree.nodes:
-                    if node.type == "TEX_IMAGE":
-                        if len(node.outputs[0].links) > 0:
-
-                            for link in node.outputs[0].links:
-
-                                # Check if Image Texture is connected to a "color" socket," or a Mix node's A and B sockets
-                                if "Color" in link.to_socket.name or "A" in link.to_socket.name or "B" in link.to_socket.name:
-                                    diffuse = node
-                                    break
-
-                    # Check if diffuse was found already, and if so, break out of the loop
-                    if diffuse != None:
-                        break
-
-                # If diffuse was found:
-                if diffuse != None:
-
-                    # Find active image editor
-                    for screen in bpy.context.screen.areas:
-                        if screen.type == "IMAGE_EDITOR":
-                            for space in screen.spaces:
-                                if space.type == "IMAGE_EDITOR":
-                                    space.image = diffuse.image
-                        else:
-                            continue
-
-                else:
-                    display_msg_box(
-                        'No texture was found. Make sure the active object has at least 1 material, with at least 1 texture assigned to it. Then go into Edit mode and select a face, then try running the operation again', 'Error', 'ERROR')
+        # Show the texture in every open image editor
+        for area in context.screen.areas:
+            if area.type == "IMAGE_EDITOR":
+                for space in area.spaces:
+                    if space.type == "IMAGE_EDITOR":
+                        space.image = diffuse.image
 
         return {'FINISHED'}
-    
+
+
 # Copy Active Face Texture operator
 
-class CopyActiveFaceTexture(bpy.types.Operator):
+class CopyActiveFaceTexture(MatBatchOperator, bpy.types.Operator):
     """Copies the diffuse texture assigned to the current active face, and stores it for pasting in another face's material"""
     bl_idname = "image.copy_active_diffuse"
     bl_label = "Copy Active Face Texture"
-    bl_options = {'REGISTER'}
+
+    @classmethod
+    def poll(cls, context):
+        return poll_active_material(cls, context)
 
     def execute(self, context):
+        material = get_active_face_material(context.active_object)
+        if material is None or material.node_tree is None:
+            return self.error('The active face has no material with nodes assigned to it.')
 
-        list_of_mats = check_for_selected()
+        diffuse = find_diffuse_node(material)
+        if diffuse is None:
+            return self.error(
+                'No texture was found. Make sure the active object has at least 1 material, with at least 1 texture assigned to it. Then go into Edit mode and select a face, then try running the operation again')
 
-        # Check if any objects are selected.
-        if list_of_mats != False:
-
-            # Get the active object
-            obj = bpy.context.active_object
-            if obj.type == "MESH":
-
-                # Get active material
-                mat = obj.active_material
-
-                node_tree = mat.node_tree
-
-                # Find the diffuse image texture node
-                diffuse = None
-
-                for node in node_tree.nodes:
-                    if node.type == "TEX_IMAGE":
-                        if len(node.outputs[0].links) > 0:
-
-                            for link in node.outputs[0].links:
-
-                                # Check if Image Texture is connected to a "color" socket," or a Mix node's A and B sockets
-                                if "Color" in link.to_socket.name or "A" in link.to_socket.name or "B" in link.to_socket.name:
-                                    
-                                    # Check if there's an actual image texture loaded in the node
-                                    if node.image:
-                                        diffuse = node
-                                        break
-
-                    # Check if diffuse was found already, and if so, break out of the loop
-                    if diffuse != None:
-                        break
-
-                # If diffuse was found:
-                if diffuse != None:
-                    bpy.context.scene.MatBatchProperties.CopiedTexture = diffuse.image.name
-                else:
-                    display_msg_box(
-                        'No texture was found. Make sure the active object has at least 1 material, with at least 1 texture assigned to it. Then go into Edit mode and select a face, then try running the operation again', 'Error', 'ERROR')
-
+        get_props(context).CopiedTexture = diffuse.image.name
+        self.report({'INFO'}, f'Copied texture "{diffuse.image.name}".')
         return {'FINISHED'}
+
 
 # Paste Active Face Texture operator
 
-class PasteActiveFaceTexture(bpy.types.Operator):
+class PasteActiveFaceTexture(MatBatchOperator, bpy.types.Operator):
     """Pastes the previously copied diffuse texture into the selected, active face's active material"""
     bl_idname = "image.paste_active_diffuse"
     bl_label = "Paste Active Face Texture"
-    bl_options = {'REGISTER'}
+
+    @classmethod
+    def poll(cls, context):
+        return poll_active_material(cls, context)
 
     def execute(self, context):
+        material = get_active_face_material(context.active_object)
+        if material is None or material.node_tree is None:
+            return self.error('The active face has no material with nodes assigned to it.')
 
-        list_of_mats = check_for_selected()
+        # Check if a texture was already copied, and still exists
+        copied_tex = get_props(context).CopiedTexture
+        if copied_tex == "":
+            return self.error('No texture has been copied yet. Use Copy Active Face Texture first.')
+        copied_image = bpy.data.images.get(copied_tex)
+        if copied_image is None:
+            return self.error(f'The copied texture "{copied_tex}" can no longer be found.')
 
-        # Check if any objects are selected.
-        if list_of_mats != False:
+        diffuse = find_diffuse_node(material, require_image=False)
+        if diffuse is None:
+            return self.error(
+                'No image texture node was found. Make sure the active object has at least 1 material, with at least 1 image texture node in its node tree.')
 
-            # Get the active object
-            obj = bpy.context.active_object
-            if obj.type == "MESH":
-
-                # Get active material
-                mat = obj.active_material
-
-                node_tree = mat.node_tree
-
-                # Check if a texture was already copied
-                copied_tex = bpy.context.scene.MatBatchProperties.CopiedTexture
-
-                if copied_tex != "" and bpy.data.images[copied_tex]:
-
-                    # Find the diffuse image texture node
-                    diffuse = None
-
-                    for node in node_tree.nodes:
-                        if node.type == "TEX_IMAGE":
-                            if len(node.outputs[0].links) > 0:
-
-                                for link in node.outputs[0].links:
-
-                                    # Check if Image Texture is connected to a "color" socket," or a Mix node's A and B sockets
-                                    if "Color" in link.to_socket.name or "A" in link.to_socket.name or "B" in link.to_socket.name:
-                                        diffuse = node
-                                        break
-
-                        # Check if diffuse was found already, and if so, break out of the loop
-                        if diffuse != None:
-                            break
-
-                    # If diffuse was found:
-                    if diffuse != None:
-                        diffuse.image = bpy.data.images[copied_tex]
-                    else:
-                        display_msg_box(
-                            'No image texture node was found. Make sure the active object has at least 1 material, with at least 1 image texture node in its node tree.', 'Error', 'ERROR')
-
+        diffuse.image = copied_image
         return {'FINISHED'}
 
 
 # Copy Texture to Material Name operator
 
-
-class CopyTexToMatName(bpy.types.Operator):
+class CopyTexToMatName(MatBatchOperator, bpy.types.Operator):
     """Finds the diffuse texture in all materials, in all selected objects, and renames the material to the diffuse's texture name (minus the file extension). If the material contains multiple diffuse textures, all of them will be appended to the material name"""
     bl_idname = "material.copy_tex_to_mat_name"
     bl_label = "Copy Diffuse Texture to Material Name"
-    bl_options = {'REGISTER'}
 
     def execute(self, context):
-
         num_processed = 0
 
-        list_of_mats = check_for_selected()
-        mats_to_rename = dict()
+        materials = get_selected_materials(context)
+        if len(materials) == 0:
+            return self.error(NO_MATERIALS_MSG)
 
-        # Check if any objects are selected.
-        if list_of_mats != False:
+        # Work out the new name of every material first. Each material is only analyzed once,
+        # no matter how many of the selected objects use it
+        new_names = {}
+        for material in materials:
+            connected = get_connected_nodes(material)
+            diffuse_textures_found = set()
 
-            # For each selected object
-            for obj in bpy.context.selected_objects:
-                if obj.type == "MESH":
+            for node in material.node_tree.nodes:
+                # Check if this is a connected Image Texture node that has a file loaded
+                if node.type != "TEX_IMAGE" or not node.image or node.name not in connected:
+                    continue
 
-                    # For each material
-                    for mat in list_of_mats:
-                        diffuse_textures_found = set()
+                for link in node.outputs[0].links:
+                    # Check if Image Texture is connected to a "color" socket, or a Mix node's A and B sockets
+                    if "Color" in link.to_socket.name or link.to_socket.name in {"A", "B"} or link.to_socket.type == 'RGBA':
+                        # Get the texture name, but without the file extension
+                        diffuse_textures_found.add(node.image.name.split(".", 1)[0])
+                        break
 
-                        if mat in bpy.data.materials.keys():
-                            node_tree = bpy.data.materials[mat].node_tree
+            if len(diffuse_textures_found) > 0:
+                new_names[material] = " ".join(sorted(diffuse_textures_found))
 
-                            # Find the diffuse image texture node
-                            if node_tree != None:
-                                for node in node_tree.nodes:
+        selected_meshes = get_selected_meshes(context)
 
-                                    if node.type == "TEX_IMAGE" and is_node_connected(bpy.data.materials[mat], node):
+        for material, finalized_name in new_names.items():
+            if material.name == finalized_name:
+                continue
 
-                                        # Check if a file is actually loaded in this image texture node
-                                        if node.image:
+            # Check if another material with that name already exists
+            existing = bpy.data.materials.get(finalized_name)
+            if existing is not None and existing != material and existing.node_tree is not None:
+                # Compare the node count for the materials - make sure they have the same amount of nodes, to avoid mismatching any unique but very similar materials
+                if len(material.node_tree.nodes) != len(existing.node_tree.nodes):
+                    finalized_name += " " + str(len(material.node_tree.nodes))
+                    existing = bpy.data.materials.get(finalized_name)
 
-                                            if len(node.outputs[0].links) > 0:
+            if existing is not None and existing != material:
+                # A matching material already exists, so the selected objects are switched over to it instead
+                replaced = False
+                for obj in selected_meshes:
+                    for slot in obj.material_slots:
+                        if slot.material == material:
+                            slot.material = existing
+                            replaced = True
+                if replaced:
+                    num_processed += 1
+            else:
+                material.name = finalized_name
+                num_processed += 1
 
-                                                for link in node.outputs[0].links:
-
-                                                    # Check if Image Texture is connected to a "color" socket," or a Mix node's A and B sockets
-                                                    if "Color" in link.to_socket.name or "A" in link.to_socket.name or "B" in link.to_socket.name or link.to_socket.type == 'RGBA':
-                                                        # Get the texture name, but without the file extension
-                                                        diffuse_name = node.image.name.split(".", 1)[0]
-                                                        diffuse_textures_found.add(diffuse_name)
-                                                        continue
-                                        else:
-                                            continue
-
-                        if len(diffuse_textures_found) > 0:
-                            mats_to_rename[mat] = diffuse_textures_found
-
-                if len(mats_to_rename.keys()) != 0:
-
-                    # If diffuse was found:
-                    for mat in mats_to_rename.keys():
-                        finalized_name = ""
-
-                        # Change the current material's name
-                        for texture in mats_to_rename[mat]:
-                            if finalized_name != "":
-                                finalized_name = finalized_name + " "
-                            finalized_name = finalized_name + texture
-
-                        # Check if a material with that name already exists
-                        if finalized_name in bpy.data.materials.keys():
-                            if mat in obj.material_slots.keys():
-
-                                # Compare the node count for the materials - make sure they have the same amount of nodes, to avoid mismatching any unique but very similar materials
-                                if len(bpy.data.materials[mat].node_tree.nodes) != len(bpy.data.materials[finalized_name].node_tree.nodes):
-                                    finalized_name += " " + str(len(bpy.data.materials[mat].node_tree.nodes))
-
-                        if finalized_name in bpy.data.materials.keys():
-                            if mat in obj.material_slots.keys():
-                                old_index = obj.material_slots[mat].slot_index
-                                if obj.material_slots[old_index].material.name != finalized_name:
-                                    obj.material_slots[old_index].material = bpy.data.materials[finalized_name]
-                                    num_processed += 1
-
-                        else:
-                            if mat in bpy.data.materials.keys():
-                                bpy.data.materials[mat].name = finalized_name
-                                if mat in list_of_mats:
-                                    list_of_mats.remove(mat)
-                                num_processed += 1
-                    
-            display_msg_box(
-                f'Renamed {num_processed} material(s).', 'Info', 'INFO')
-
-        return {'FINISHED'}
+        return self.finish(f'Renamed {num_processed} material(s).')
 
 
 # Isolate by Material Trait operator
 
-class IsolateByMatTrait(bpy.types.Operator):
+class IsolateByMatTrait(MatBatchOperator, bpy.types.Operator):
     """Searches any currently selected meshes for assigned materials with a specific trait, and isolates those polygons into a separate object (and optionally, a dedicated collection)"""
     bl_idname = "material.isolate_by_trait"
     bl_label = "Isolate by Material Trait"
-    bl_options = {'REGISTER'}
 
     def execute(self, context):
-
-        list_of_mats = check_for_selected()
-        isolate_to_collection = bpy.context.scene.MatBatchProperties.IsolateCollection
-        principled_alpha_slot = 21 if bpy.app.version < (4, 0, 0) else 4
-        principled_emissive_color_slot = 19 if bpy.app.version < (4, 0, 0) else 27
-        principled_emissive_strength_slot = 20 if bpy.app.version < (4, 0, 0) else 28
-        trait = bpy.context.scene.MatBatchProperties.IsolateTrait
-        matching_materials = set()
-        separated_objs = set()
-
-        root_collection = None
-
-        # Check if any objects are selected.
-        if list_of_mats != False:
-
-            for obj in bpy.context.selected_objects:
-                if obj.type == "MESH":
-
-                    for mat in list_of_mats:
-
-                        material = bpy.data.materials[mat]
-
-                        if bpy.app.version < (6, 0, 0):
-                            material.use_nodes = True
-                        is_transparent = False
-                        is_emissive = False
-                        is_animated = False
-
-                        if material:
-
-                            if bpy.app.version < (6, 0, 0):
-                                if material.use_nodes == False:
-                                    continue
-
-                            for node in material.node_tree.nodes:
-                                if is_node_connected(material, node):
-
-                                    if trait == "transparent":
-                                        
-                                        # Transparency scenario 1 - Principled BSDF with alpha input
-                                        if node.type == "BSDF_PRINCIPLED":
-                                            if len(node.inputs[principled_alpha_slot].links) > 0 or node.inputs[principled_alpha_slot].default_value != 1:
-                                                is_transparent = True
-                                                break
-
-                                        # Transparency scenario 2 - Transparent BSDF
-                                        elif node.type == "BSDF_TRANSPARENT":
-                                            is_transparent = True
-                                            break
-                                        
-                                    if trait == "emissive":
-
-                                        # Emissive scenario 1 - Principled BSDF with emissive input
-                                        if node.type == "BSDF_PRINCIPLED":
-                                            em_color_slot = node.inputs[principled_emissive_color_slot]
-                                            em_strength_slot = node.inputs[principled_emissive_strength_slot]
-                                            if em_strength_slot.default_value != 0.0 or len(em_strength_slot.links) > 0:
-                                                if len(em_color_slot.links) > 0:
-                                                    is_emissive = True
-                                                    break
-                                                elif list(em_color_slot.default_value) != [0.0,0.0,0.0,1.0] and list(em_color_slot.default_value) != [0.0,0.0,0.0,0.0]:
-                                                    is_emissive = True
-                                                    break
-
-                                        # Emissive scenario 2 - Emission shader
-                                        elif node.type == "EMISSION":
-                                            is_emissive = True
-                                            break
-                
-                                        
-                                    if trait == "animated":
-
-                                        # Animated scenario 1 - Animation data exists and isn't "none"
-                                        if material.node_tree.animation_data != None:
-                                            is_animated = True
-                                            break
-
-                                        # Animated scenario 2 - Image Sequence node
-                                        elif node.type == "TEX_IMAGE":
-                                            if node.image and node.image.source == 'SEQUENCE':
-                                                is_animated = True
-                                                break
-                                            
-                        if is_transparent and trait == "transparent":
-                            matching_materials.add(material.name)
-                        if is_emissive and trait == "emissive":
-                            matching_materials.add(material.name)
-                        if is_animated and trait == "animated":
-                            matching_materials.add(material.name)
-
+        props = get_props(context)
+        trait = props.IsolateTrait
+        separated_objs = []
         materials_matched_count = 0
+
+        materials = get_selected_materials(context)
+        if len(materials) == 0:
+            return self.error(NO_MATERIALS_MSG)
+
+        # Each material is only analyzed once, no matter how many of the selected objects use it
+        matching_materials = [material for material in materials if material_has_trait(material, trait)]
+
         if len(matching_materials) > 0:
 
-            # Search all selected mesh objects for faces that have this material assigned.
-            mesh_objects = [obj for obj in bpy.context.selected_objects if obj.type == "MESH" and not (obj.name.endswith("_" + trait))]
+            # Search all selected mesh objects for faces that have a matching material assigned.
+            mesh_objects = [obj for obj in get_selected_meshes(context) if not obj.name.endswith("_" + trait)]
             if len(mesh_objects) == 0:
-                display_msg_box(
-                    f'Selected trait has already been fully isolated in the selected object(s).', 'Info', 'INFO')
-                return {'FINISHED'}
-            
-            bpy.ops.object.select_all(action='DESELECT')
+                return self.finish('Selected trait has already been fully isolated in the selected object(s).')
+
+            if context.mode != 'OBJECT':
+                bpy.ops.object.mode_set(mode='OBJECT')
+
             for obj in mesh_objects:
                 obj.hide_set(False)
-                obj.select_set(True)
-                bpy.context.view_layer.objects.active = obj
 
                 matching_faces = set()
                 for material in matching_materials:
-                    material_matched = False
-                    for face_index in find_faces_with_material(obj, material):
-                        matching_faces.add(face_index)
-                        material_matched = True
-                    if material_matched:
+                    faces = find_faces_with_material(obj, material)
+                    if len(faces) > 0:
+                        matching_faces.update(faces)
                         materials_matched_count += 1
 
-                if len(matching_faces) > 0:
-                    if len(obj.data.polygons) == len(matching_faces):
-                        continue
-                    separated_obj = separate_faces(obj, matching_faces)
-                    separated_obj.name = obj.name + "_" + trait
+                # Nothing to separate if no faces match, or if the whole object matches
+                if len(matching_faces) == 0 or len(obj.data.polygons) == len(matching_faces):
+                    continue
 
-                    separated_objs.add(separated_obj)
-            
-            if isolate_to_collection:
-                if trait.capitalize() in bpy.context.scene.collection.children.keys():
-                    root_collection = bpy.context.scene.collection.children[trait.capitalize()]
-                else:
-                    root_collection = bpy.data.collections.new(trait.capitalize())
-                    bpy.context.scene.collection.children.link(root_collection)
+                separated_obj = separate_faces(context, obj, matching_faces)
+                if separated_obj is None:
+                    continue
+                separated_obj.name = obj.name + "_" + trait
+                separated_objs.append(separated_obj)
+
+            if props.IsolateCollection and len(separated_objs) > 0:
+                collection_name = trait.capitalize()
+                root_collection = context.scene.collection.children.get(collection_name)
+                if root_collection is None:
+                    root_collection = bpy.data.collections.new(collection_name)
+                    context.scene.collection.children.link(root_collection)
 
                 for obj in separated_objs:
-                    # Unlink the new collision model from other collections
-                    obj_collections = [
-                        c for c in bpy.data.collections if obj.name in c.objects.keys()]
-                    for c in obj_collections:
-                        if obj.name in c.objects.keys():
-                            c.objects.unlink(obj)
-                    if obj.name in bpy.context.scene.collection.objects.keys():
-                        bpy.context.scene.collection.objects.unlink(obj)
-
+                    # Unlink the new object from other collections
+                    for collection in list(obj.users_collection):
+                        collection.objects.unlink(obj)
                     root_collection.objects.link(obj)
-                    bpy.context.view_layer.objects.active = obj
-                    obj.select_set(True)
 
-        display_msg_box(
-            f'Isolated {materials_matched_count} {trait} material(s) into {len(separated_objs)} separate object(s).', 'Info', 'INFO')
-        return {'FINISHED'}
+            # Leave the new objects selected
+            bpy.ops.object.select_all(action='DESELECT')
+            for obj in separated_objs:
+                obj.select_set(True)
+                context.view_layer.objects.active = obj
 
-# Update Backface Culling operator 
+        return self.finish(
+            f'Isolated {materials_matched_count} {trait} material(s) into {len(separated_objs)} separate object(s).')
 
-class UpdateBackfaceCulling(bpy.types.Operator):
+
+# Update Backface Culling operator
+
+class UpdateBackfaceCulling(MatBatchOperator, bpy.types.Operator):
     """Updates the backface culling settings in all materials in all selected objects, based on the settings above"""
     bl_idname = "material.update_backface_culling"
     bl_label = "Update Backface Culling"
-    bl_options = {'REGISTER'}
 
     def execute(self, context):
-
+        props = get_props(context)
         num_processed = 0
-        list_of_mats = check_for_selected()
 
-        # Check if any objects are selected.
-        if list_of_mats != False:
+        materials = get_selected_materials(context, require_nodes=False)
+        if len(materials) == 0:
+            return self.error(NO_MATERIALS_MSG)
 
-            backface_culling_camera = bpy.context.scene.MatBatchProperties.BackfaceCamera
-            backface_culling_shadow = bpy.context.scene.MatBatchProperties.BackfaceShadow
-            backface_culling_lightprobe = bpy.context.scene.MatBatchProperties.BackfaceLightProbe
+        for material in materials:
+            material.use_backface_culling = props.BackfaceCamera
+            material.use_backface_culling_shadow = props.BackfaceShadow
+            material.use_backface_culling_lightprobe_volume = props.BackfaceLightProbe
+            num_processed += 1
 
-            for mat in list_of_mats:
-                material = bpy.data.materials[mat]
-                material.use_backface_culling = backface_culling_camera
-
-                if bpy.app.version >= (4, 1, 0):
-                    material.use_backface_culling_shadow = backface_culling_shadow
-                if bpy.app.version >= (4, 2, 0):
-                    material.use_backface_culling_lightprobe_volume = backface_culling_lightprobe
-
-                num_processed += 1
-
-        display_msg_box(
-            f'Updated backface culling settings in {num_processed} material(s).', 'Info', 'INFO')
-
-        return {'FINISHED'}
+        return self.finish(f'Updated backface culling settings in {num_processed} material(s).')
 
 
 # Rename All Textures by Hash
 
-class RenameTexturesByHash(bpy.types.Operator):
+class RenameTexturesByHash(MatBatchOperator, bpy.types.Operator):
     """Rename ALL textures in this Blender file by generating a unique MD5-generated hash for each texture"""
     bl_idname = "material.rename_textures_by_hash"
     bl_label = "Rename All Textures by Hash"
-    bl_options = {'REGISTER'}
+
+    @classmethod
+    def poll(cls, context):
+        if len(bpy.data.images) == 0:
+            cls.poll_message_set("There are no textures in this Blender file")
+            return False
+        return True
 
     def execute(self, context):
-
         num_processed = 0
         num_dupes_removed = 0
-        duplicates_to_remove = set()
-        original_images = set()
 
-        def generate_hash_from_image(image):
-            pixels = np.empty(len(image.pixels), dtype=np.float32)
-            image.pixels.foreach_get(pixels)
-            hash_object = hashlib.md5(pixels.tobytes())  # Generate MD5 hash
-            return hash_object.hexdigest()  # Return hexadecimal MD5 hash string
+        # Skip images with no pixel data (missing source files, Render
+        # Result, etc.) - they would all hash identically and get merged
+        original_images = [image for image in bpy.data.images if len(image.pixels) > 0]
+        if len(original_images) == 0:
+            return self.error('No textures found.')
 
-        for image in bpy.data.images:
-            # Skip images with no pixel data (missing source files, Render
-            # Result, etc.) - they would all hash identically and get merged
-            if len(image.pixels) == 0:
+        # The first image found for each hash is kept. Any later image with the same
+        # hash is a duplicate: all of its users (material nodes, node groups, worlds,
+        # brushes, etc.) are remapped to the kept image before it is removed
+        kept_images = {}
+        duplicates_to_remove = []
+        for image in sorted(original_images, key=lambda img: img.name):
+            hash_name = get_image_pixel_hash(image)[:32]
+            if hash_name in kept_images:
+                image.user_remap(kept_images[hash_name])
+                duplicates_to_remove.append(image)
                 continue
-            original_images.add(image)
-
-        for image in original_images:
-            hash_name = generate_hash_from_image(image)[:32]
-            if hash_name[:32] in bpy.data.images.keys():
-                duplicates_to_remove.add(hash_name)
-            image.name = hash_name
+            kept_images[hash_name] = image
             num_processed += 1
 
-        for material in bpy.data.materials:
-            if material.node_tree:
+        for image in duplicates_to_remove:
+            bpy.data.images.remove(image)
+            num_dupes_removed += 1
+
+        # Rename in two passes, so an image that already carries another image's
+        # hash as its name can't force Blender to add a ".001" suffix
+        for index, image in enumerate(kept_images.values()):
+            image.name = f"mbt_tmp_rename_{index}"
+        for hash_name, image in kept_images.items():
+            image.name = hash_name
+
+        return self.finish(
+            f'Renamed {num_processed} texture(s).\nRemoved {num_dupes_removed} duplicate textures.')
+
+
+# Audit Materials operator
+
+class AuditMaterials(MatBatchOperator, bpy.types.Operator):
+    """Checks all materials in all selected objects for common problems: missing images, UV map or color attribute names that don't exist on the object, no Material Output, and empty material slots. Nothing is modified. The full report is written to a text in the Text Editor"""
+    bl_idname = "material.audit_materials"
+    bl_label = "Audit Materials"
+
+    REPORT_NAME = "Material Audit Report"
+    MAX_POPUP_LINES = 15
+
+    def execute(self, context):
+        meshes = get_selected_meshes(context)
+
+        # Every material is audited once, against all of the selected objects that use it.
+        # Unlike the other operators, this includes materials linked from other .blend files
+        material_users = {}
+        empty_slots = {}
+        for obj in meshes:
+            for slot in obj.material_slots:
+                if slot.material is None:
+                    empty_slots[obj.name] = empty_slots.get(obj.name, 0) + 1
+                else:
+                    material_users.setdefault(slot.material, [])
+                    if obj not in material_users[slot.material]:
+                        material_users[slot.material].append(obj)
+
+        lines = []
+        num_problems = 0
+        num_materials_with_problems = 0
+
+        for material in sorted(material_users, key=lambda mat: mat.name_full):
+            problems = audit_material(material, material_users[material])
+            if len(problems) == 0:
+                continue
+            num_problems += len(problems)
+            num_materials_with_problems += 1
+            lines.append(f'{material.name_full}  (used by: {format_name_list([obj.name for obj in material_users[material]])})')
+            for problem in problems:
+                lines.append(f'    - {problem}')
+
+        for obj_name in sorted(empty_slots):
+            num_problems += 1
+            lines.append(f'Object "{obj_name}" has {empty_slots[obj_name]} empty material slot(s)')
+
+        objects_without_materials = sorted(obj.name for obj in meshes if len(obj.material_slots) == 0)
+        if len(objects_without_materials) > 0:
+            num_problems += 1
+            lines.append(f'Object(s) with no materials at all: {format_name_list(objects_without_materials)}')
+
+        summary = f'Audited {len(material_users)} material(s) on {len(meshes)} object(s).'
+        if num_problems == 0:
+            summary += '\nNo problems found.'
+        else:
+            summary += f'\nFound {num_problems} problem(s), {num_materials_with_problems} material(s) affected.'
+
+        # The full report goes into a text datablock, since a pop-up can only show so many lines
+        report_text = bpy.data.texts.get(self.REPORT_NAME)
+        if report_text is None:
+            report_text = bpy.data.texts.new(self.REPORT_NAME)
+        report_text.clear()
+        report_text.write(summary + "\n\n" + "\n".join(lines) + "\n")
+
+        self.report({'INFO'}, summary.replace("\n", " "))
+        message = summary
+        if len(lines) > 0:
+            message += "\n\n" + "\n".join(lines[:self.MAX_POPUP_LINES])
+            if len(lines) > self.MAX_POPUP_LINES:
+                message += f'\n... and {len(lines) - self.MAX_POPUP_LINES} more line(s).'
+            message += f'\n\nFull report: Text Editor > "{self.REPORT_NAME}"'
+        display_msg_box(message, 'Material Audit', 'ERROR' if num_problems > 0 else 'INFO')
+        return {'FINISHED'}
+
+
+# Hook Up Texture Set operator
+
+class HookupTextureSet(MatBatchOperator, bpy.types.Operator):
+    """Finds the normal, roughness, metallic and ambient occlusion textures that belong to each material's albedo texture (by filename, e.g. brick_n, brick_r, brick_m, brick_ao) and connects them to the Principled BSDF, in all materials in all selected objects. Inputs that are already connected are left alone"""
+    bl_idname = "material.hookup_texture_set"
+    bl_label = "Hook Up Texture Sets"
+
+    def execute(self, context):
+        materials = get_selected_materials(context)
+        if len(materials) == 0:
+            return self.error(NO_MATERIALS_MSG)
+
+        num_processed = 0
+        map_counts = {map_type: 0 for map_type in TEXTURE_SET_SUFFIXES}
+
+        for material in materials:
+            hooked_up = hookup_texture_set(material)
+            if len(hooked_up) > 0:
+                num_processed += 1
+            for map_type in hooked_up:
+                map_counts[map_type] += 1
+
+        msg = f'Hooked up textures in {num_processed} of {len(materials)} material(s).'
+        if num_processed > 0:
+            msg += "\n" + ", ".join(f'{map_type}: {count}' for map_type, count in map_counts.items())
+        else:
+            msg += "\nNothing new to connect: the textures are already hooked up, no matching\ntextures were found next to the albedo textures, or there is no Principled BSDF."
+        return self.finish(msg)
+
+
+# Merge Duplicate Materials operator
+
+class MergeDuplicateMaterials(MatBatchOperator, bpy.types.Operator):
+    """Finds materials in the selected objects that are identical in content - same settings, same nodes, same values, same connections and same texture pixels - and merges them into one. Names are ignored, so 'Brick' and 'Brick.001' are only merged if they really are the same, while identical materials with unrelated names are merged too. Every user of a duplicate in this Blender file is switched to the kept material, and material slots that end up holding the same material are collapsed into one"""
+    bl_idname = "material.merge_duplicate_materials"
+    bl_label = "Merge Duplicate Materials"
+
+    MAX_POPUP_LINES = 15
+
+    def execute(self, context):
+        materials = get_selected_materials(context, require_nodes=False)
+        if len(materials) == 0:
+            return self.error(NO_MATERIALS_MSG)
+
+        # Textures are compared by their pixels, so duplicated image datablocks don't keep materials apart
+        images = set()
+        for material in materials:
+            if material.node_tree is not None:
                 for node in material.node_tree.nodes:
-                    if node.type == 'TEX_IMAGE' and node.image and node.image.name.split(".")[0] in duplicates_to_remove:
-                        node.image = bpy.data.images[node.image.name.split(".")[0]]
-            else:
+                    image = getattr(node, "image", None)
+                    if image is not None:
+                        images.add(image)
+        image_keys = build_image_content_keys(images)
+
+        # Group the materials by content
+        groups = {}
+        for material in materials:
+            fingerprint = get_material_fingerprint(material, image_keys)
+            if fingerprint is not None:
+                groups.setdefault(fingerprint, []).append(material)
+
+        def keeper_priority(material):
+            # Prefer names without a ".001" style suffix, then shorter names
+            return (re.search(r"\.\d{3,}$", material.name) is not None, len(material.name), material.name)
+
+        num_merged = 0
+        lines = []
+        kept_materials = set()
+        for group in groups.values():
+            if len(group) < 2:
                 continue
 
-        # Remove any duplicate images (renamed to "<hash>.001" etc. by Blender
-        # when the hash name was already taken). Only touch images whose base
-        # name is a hash we assigned, so skipped/unrenamed images are safe.
-        for image in list(bpy.data.images):
-            if "." in image.name and image.name.split(".")[0] in duplicates_to_remove:
-                bpy.data.images.remove(image)
-                num_dupes_removed += 1
+            keeper = min(group, key=keeper_priority)
+            kept_materials.add(keeper)
+            removed_names = []
+            for duplicate in group:
+                if duplicate == keeper:
+                    continue
+                removed_names.append(duplicate.name)
+                # Switch every user in this Blender file (material slots of all objects, in all scenes) to the kept material
+                duplicate.user_remap(keeper)
+                bpy.data.materials.remove(duplicate)
+                num_merged += 1
+            lines.append(f'{keeper.name}  <-  {format_name_list(removed_names)}')
 
-        if len(bpy.data.images) > 0: 
-            display_msg_box(
-                f'Renamed {num_processed} texture(s).\nRemoved {str(num_dupes_removed)} duplicate textures.', 'Info', 'INFO')
-        else:
-            display_msg_box(
-                'No textures found.', 'Error', 'ERROR')
+        if num_merged == 0:
+            return self.finish(f'No duplicates found among {len(materials)} material(s).')
 
+        # After merging, an object can have several slots that hold the same material. Those are collapsed into one,
+        # on every mesh in this Blender file that uses a kept material. Face data can't be changed in Edit mode
+        was_in_edit_mode = context.mode == 'EDIT_MESH'
+        if was_in_edit_mode:
+            bpy.ops.object.mode_set(mode='OBJECT')
+
+        mesh_users = {}
+        for obj in bpy.data.objects:
+            if obj.type == "MESH" and obj.data.library is None:
+                mesh_users.setdefault(obj.data, []).append(obj)
+
+        num_slots_removed = 0
+        num_meshes_collapsed = 0
+        for mesh, users in mesh_users.items():
+            if not any(slot.material in kept_materials for obj in users for slot in obj.material_slots):
+                continue
+            removed = collapse_duplicate_slots(mesh, users, kept_materials)
+            if removed > 0:
+                num_slots_removed += removed
+                num_meshes_collapsed += 1
+
+        if was_in_edit_mode:
+            bpy.ops.object.mode_set(mode='EDIT')
+
+        summary = f'Merged {num_merged} duplicate material(s) into {len(lines)} material(s).'
+        if num_slots_removed > 0:
+            summary += f'\nCollapsed {num_slots_removed} duplicate material slot(s) on {num_meshes_collapsed} mesh(es).'
+        self.report({'INFO'}, summary.replace("\n", " "))
+        message = summary + "\n\n" + "\n".join(sorted(lines)[:self.MAX_POPUP_LINES])
+        if len(lines) > self.MAX_POPUP_LINES:
+            message += f'\n... and {len(lines) - self.MAX_POPUP_LINES} more.'
+        display_msg_box(message, 'Merge Duplicate Materials', 'INFO')
         return {'FINISHED'}
 
 # End classes
 
 
-def menu_func(self, context):
-    self.layout.operator(PasteBakeTargetNode.bl_idname)
-    self.layout.operator(CopyBakeTargetNode.bl_idname)
-    self.layout.operator(DeleteBakeTargetNode.bl_idname)
-    self.layout.operator(AssignUVMapNode.bl_idname)
-    self.layout.operator(OverwriteUVSlotName.bl_idname)
-    self.layout.operator(SetUVSlotAsActive.bl_idname)
-    self.layout.operator(AssignVCToNodes.bl_idname)
-    self.layout.operator(SetBlendMode.bl_idname)
-    self.layout.operator(SetAsTemplateNode.bl_idname)
-    self.layout.operator(UnifyNodeSettings.bl_idname)
-    self.layout.operator(SwitchShader.bl_idname)
-    self.layout.operator(ApplyMatTemplate.bl_idname)
-    self.layout.operator(FindActiveFaceTexture.bl_idname)
-    self.layout.operator(CopyTexToMatName.bl_idname)
-    self.layout.operator(IsolateByMatTrait.bl_idname)
-    self.layout.operator(RenameTexturesByHash.bl_idname)
+def material_menu_func(self, context):
+    '''Adds entries to the Material Specials menu - the small down arrow button next to the material slot list'''
+    self.layout.separator()
+    self.layout.operator(AuditMaterials.bl_idname, icon='VIEWZOOM')
+    self.layout.operator(MergeDuplicateMaterials.bl_idname, icon='AUTOMERGE_ON')
 
 
 def imageeditor_menu_func(self, context):
@@ -2665,12 +2630,9 @@ class MaterialBatchToolsPanel(bpy.types.Panel):
     def poll(cls, context):
         return (context.object != None)
 
-    def draw_header(self, context):
-        layout = self.layout
-
     def draw(self, context):
-        layout = self.layout
-        layout.enabled = (len(bpy.context.selected_objects) > 0)
+        # Everything is drawn by the sub-panels below
+        pass
 
 class MaterialBatchToolsSubPanel_Nodes(bpy.types.Panel):
     bl_parent_id = "MATERIAL_PT_matbatchtools"
@@ -2684,9 +2646,6 @@ class MaterialBatchToolsSubPanel_Nodes(bpy.types.Panel):
     @ classmethod
     def poll(cls, context):
         return (context.object != None)
-
-    def draw_header(self, context):
-        layout = self.layout
 
     def draw(self, context):
         layout = self.layout
@@ -2734,6 +2693,7 @@ class MaterialBatchToolsSubPanel_Nodes(bpy.types.Panel):
         rowSwitchShader1 = boxTemplate.row()
         rowSwitchShader2 = boxTemplate.row()
         rowTemplate1 = boxTemplate.row()
+        colCustomTemplate = boxTemplate.column()
         rowTemplate2 = boxTemplate.row()
         rowTemplate3 = boxTemplate.row()
 
@@ -2742,8 +2702,21 @@ class MaterialBatchToolsSubPanel_Nodes(bpy.types.Panel):
         rowSwitchShader2.operator("material.switch_shader")
 
         rowTemplate1.prop(bpy.context.scene.MatBatchProperties, "Template")
+
+        # The custom template's material picker is only shown while the Custom Template option is selected
+        if bpy.context.scene.MatBatchProperties.Template == "CUSTOM":
+            colCustomTemplate.prop(
+                bpy.context.scene.MatBatchProperties, "CustomTemplateMaterial")
+            colCustomTemplate.operator("material.set_custom_template")
         rowTemplate2.prop(bpy.context.scene.MatBatchProperties, "SkipTexture")
         rowTemplate3.operator("material.apply_mat_template")
+
+        layout.separator()
+
+        # Texture Set UI
+        boxTextureSet = layout.box()
+        boxTextureSet.label(text="Texture Sets")
+        boxTextureSet.operator("material.hookup_texture_set")
 
 class MaterialBatchToolsSubPanel_Transparency(bpy.types.Panel):
     bl_parent_id = "MATERIAL_PT_matbatchtools"
@@ -2757,9 +2730,6 @@ class MaterialBatchToolsSubPanel_Transparency(bpy.types.Panel):
     @ classmethod
     def poll(cls, context):
         return (context.object != None)
-
-    def draw_header(self, context):
-        layout = self.layout
 
     def draw(self, context):
         layout = self.layout
@@ -2794,8 +2764,6 @@ class MaterialBatchToolsSubPanel_Transparency(bpy.types.Panel):
                               "BackfaceShadow")
         rowBackfaceCulling3.prop(bpy.context.scene.MatBatchProperties,
                               "BackfaceLightProbe")
-        rowBackfaceCulling2.enabled = bpy.app.version >= (4, 2, 0)
-        rowBackfaceCulling3.enabled = bpy.app.version >= (4, 2, 0)
         rowBackfaceCulling4.operator("material.update_backface_culling")
 
 class MaterialBatchToolsSubPanel_UV_VC(bpy.types.Panel):
@@ -2810,9 +2778,6 @@ class MaterialBatchToolsSubPanel_UV_VC(bpy.types.Panel):
     @ classmethod
     def poll(cls, context):
         return (context.object != None)
-
-    def draw_header(self, context):
-        layout = self.layout
 
     def draw(self, context):
         layout = self.layout
@@ -2879,9 +2844,6 @@ class MaterialBatchToolsSubPanel_Isolate(bpy.types.Panel):
     def poll(cls, context):
         return (context.object != None)
 
-    def draw_header(self, context):
-        layout = self.layout
-
     def draw(self, context):
         layout = self.layout
 
@@ -2916,6 +2878,7 @@ classes = (
     UnifyNodeSettings,
     SwitchShader,
     ApplyMatTemplate,
+    SetCustomTemplate,
     FindActiveFaceTexture,
     CopyActiveFaceTexture,
     PasteActiveFaceTexture,
@@ -2923,6 +2886,9 @@ classes = (
     IsolateByMatTrait,
     UpdateBackfaceCulling,
     RenameTexturesByHash,
+    AuditMaterials,
+    HookupTextureSet,
+    MergeDuplicateMaterials,
     MaterialBatchToolsPanel,
     MaterialBatchToolsSubPanel_Nodes,
     MaterialBatchToolsSubPanel_UV_VC,
@@ -2939,6 +2905,7 @@ def register():
         type=MatBatchProperties)
 
     bpy.types.IMAGE_MT_image.append(imageeditor_menu_func)
+    bpy.types.MATERIAL_MT_context_menu.append(material_menu_func)
 
 
 def unregister():
@@ -2948,6 +2915,7 @@ def unregister():
     del bpy.types.Scene.MatBatchProperties
 
     bpy.types.IMAGE_MT_image.remove(imageeditor_menu_func)
+    bpy.types.MATERIAL_MT_context_menu.remove(material_menu_func)
 
 
 if __name__ == "__main__":
