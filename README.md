@@ -22,7 +22,7 @@ Finding this addon useful? Please consider starring it ⭐, [leaving a review](h
 - **Shader Switch** - instantly swap the Principled BSDF shader with the Emission shader, or vise versa, in all materials in all selected objects. Useful for instantly toggling fullbright on/off on a model. The first input/output connections for the original shader are preserved.
 - **Isolate by Material Trait** - Separates faces that have assigned materials with certain traits, in all selected meshes, to a separate object automatically. Currently, three are supported - Emissive, Transparent, and Animated. An optional setting can automatically move geometry to a dedicated collection for easier finding.
 - **Find/Copy/Paste Active Face Texture** - Allows you to quickly find, copy, and paste the diffuse texture of the currently active or last selected face. The Find operator loads the texture in the Image Editor. All 3 operators be found by search and assigned to your Quick Favorites for easy access, or accessed via Blender's Image Editor's "Image" menu
-- **Copy Diffuse Texture to Material Name** - Finds the diffuse texture in all materials, in all selected objects, and if one is found, the diffuse texture's name is copied to its material's name. Can be accessed from the UV Editor's "Image" menu. If multiple textures are found in the material, all of their names are appended to the material's name.
+- **Copy Diffuse Texture to Material Name** - Finds the diffuse texture in all materials, in all selected objects, and if one is found, the diffuse texture's name is copied to its material's name. Can be accessed from the UV Editor's "Image" menu. If several materials share the same diffuse texture but differ in other ways, they are numbered (e.g. `texture`, `texture_2`, `texture_3`). Exact duplicates are replaced by the material that already has the name.
 - **Rename All Textures by Hash** - Renames ALL textures in the Blender file by generating a unique MD5-based hash for each texture. Can be found in the "Image" menu of the UV Editor or Image Editor.
 
 
@@ -34,6 +34,11 @@ Requires Blender 4.2 LTS or higher.
 - If you want a more stable release, check the [Releases](https://github.com/theanine3D/mat-batch-tools/releases).
 - After downloading either of the above, go into Blender's addon preferences (Edit → Preferences → Get Extensions)
 - Click the dropdown arrow in the top right corner, choose "Install from Disk...", then browse to the ZIP file you downloaded and select it
+
+## Languages
+The interface, tooltips and messages are translated into German, French, Spanish, Portuguese (Brazil and Portugal), Russian, Japanese, Chinese (Simplified and Traditional), Hindi and Arabic. The add-on follows the language set in Blender's Preferences > Interface > Translation, including the separate Interface, Tooltips and Reports toggles there.
+
+The translations live in the `translations` folder, one file per language. Arabic is edited in `ar_EG.py`; afterwards, run `make_arabic_display.py` (needs GNU FriBidi) to regenerate `ar_EG_display.py`, the pre-shaped version Blender can draw.
 
 ## Notes
 - Every operator in this addon can be undone (Ctrl+Z). Keeping a backup copy of your blend file is still a good idea before large batch changes.
